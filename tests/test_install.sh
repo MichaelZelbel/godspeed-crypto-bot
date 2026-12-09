@@ -136,6 +136,8 @@ id "$NAME" >/dev/null 2>&1 && pass "system user exists" || fail "system user mis
 for k in daily guard deadline report terms relay; do
   check "timer $k is enabled and active" systemctl is-active --quiet "$NAME-$k.timer"
 done
+check "the ICT test's two units are installed" test -f "/etc/systemd/system/$NAME-ict.service" -a -f "/etc/systemd/system/$NAME-ict.timer"
+check "and its timer is not switched on by the installer" bash -c "! systemctl is-active --quiet $NAME-ict.timer && ! systemctl is-enabled --quiet $NAME-ict.timer"
 check "config starts in paper, mainnet, mix" grep -q '^mode = "paper"' "$ETC/config.toml"
 grep -q '^network = "mainnet"' "$ETC/config.toml" && grep -q '^strategy = "mix"' "$ETC/config.toml" && pass "network and strategy" || fail "network/strategy"
 check "config names the Godspeed folder" grep -q "^godspeed_dir = \"$GS\"" "$ETC/config.toml"
@@ -174,7 +176,16 @@ check "the update left no download folder behind either" bash -c "! ls -d ${TMPD
 check "page kept" test "$(cat "$PAGE/extra.html")" = "my page"
 check "state still belongs to the bot's user" test "$(stat -c %U "$STATE/keepme")" = "$NAME"
 for k in daily guard relay; do check "timer $k is active after the update" systemctl is-active --quiet "$NAME-$k.timer"; done
+check "the ICT timer, off before, is still off after the update" bash -c "! systemctl is-active --quiet $NAME-ict.timer"
 rm -f "$STATE/HALT"
+# An ICT timer that the person switched on stays on through an update, and is not switched on by it otherwise.
+"/usr/local/sbin/$NAME" ict enable >/dev/null 2>&1
+check "ict enable starts the timer and writes the settings" bash -c "systemctl is-active --quiet $NAME-ict.timer && grep -q '^enabled = true' $ETC/config.toml"
+out="$(bash "$INSTALL" --godspeed "$GS" --restricted no --source "$SRC" 2>&1)"; code=$?
+[ "$code" -eq 0 ] && pass "an update with the ICT timer on finished" || fail "an update with the ICT timer on failed (exit $code)"
+check "the ICT timer is still on after that update" systemctl is-active --quiet "$NAME-ict.timer"
+"/usr/local/sbin/$NAME" ict disable >/dev/null 2>&1
+check "ict disable stops it and keeps the records" bash -c "! systemctl is-active --quiet $NAME-ict.timer && test -s $STATE/bot.sqlite"
 
 # Since 0.2.0 a live bot is updated all the same (an update from 0.1 must reach a live bot, whose go-live sentence now
 # names the strategy): its own check fails, real money stays paused until it passes, and nothing is run.

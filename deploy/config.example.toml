@@ -29,3 +29,12 @@ drawdown_halt = 0.25         # halt and flatten 25% below the starting capital
 [guard]
 trigger_leverage = 4.0
 target_leverage = 2.5
+
+# The ICT test: a second book of its own that trades the ICT setup on Bitcoin and Ether, on paper, once a minute.
+# Off unless you switch it on: godspeed-crypto-bot ict enable [--capital USDC]  (and: ict disable). It never touches
+# the daily strategy above. Its decisions always come from mainnet prices; "live" is refused in this version.
+# [ict]
+# enabled = false
+# mode = "paper"             # paper only for now
+# network = "testnet"        # where its orders would go when it trades for real (never mainnet)
+# capital_usdc = 1000        # its own starting play money

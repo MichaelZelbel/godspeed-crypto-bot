@@ -1,0 +1,11 @@
+[Unit]
+Description=@DISPLAY@: the ICT test, once a minute (timer; installed off, switched on by: @NAME@ ict enable)
+
+[Timer]
+OnCalendar=*-*-* *:*:20
+AccuracySec=1s
+Persistent=false
+Unit=@NAME@-ict.service
+
+[Install]
+WantedBy=timers.target

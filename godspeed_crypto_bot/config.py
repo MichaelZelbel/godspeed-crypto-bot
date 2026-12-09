@@ -48,6 +48,39 @@ class Guard:
     shrink_step: float = 0.1  # carry pairs shrink in steps of 10%
 
 
+ICT_MODES = ("paper", "live")
+ICT_LIVE_AVAILABLE = False  # ticket 04 turns this on: until then the ICT book trades on paper only
+ICT_MAINNET_REFUSAL = "Real money for the ICT test is not offered in this version."
+ICT_LIVE_REFUSAL = "The ICT test trades on paper only in this version; practice-exchange orders come in a later one."
+
+
+@dataclass
+class Ict:
+    """The ICT test, a second book of its own (ict_book.py): off unless enabled. Its orders go to ``network`` only
+    when ``mode`` is live; its decisions always come from mainnet candles and books."""
+
+    enabled: bool = False
+    mode: str = "paper"
+    network: str = "testnet"
+    capital_usdc: float = 1000.0
+
+    def validate(self):
+        if not isinstance(self.enabled, bool):
+            raise ValueError("ict.enabled must be true or false")
+        if self.mode not in ICT_MODES:
+            raise ValueError(f"ict.mode must be one of {ICT_MODES}, not {self.mode!r}")
+        if self.network not in NETWORKS:
+            raise ValueError(f"ict.network must be one of {NETWORKS}, not {self.network!r}")
+        if self.mode == "live" and self.network == "mainnet":
+            raise ValueError(ICT_MAINNET_REFUSAL)
+        if self.mode == "live" and not ICT_LIVE_AVAILABLE:
+            raise ValueError(ICT_LIVE_REFUSAL)
+        if (not isinstance(self.capital_usdc, (int, float)) or isinstance(self.capital_usdc, bool)
+                or not math.isfinite(self.capital_usdc) or not self.capital_usdc > 0):
+            raise ValueError("ict.capital_usdc must be a positive number")
+        return self
+
+
 @dataclass
 class Config:
     mode: str = "dry-run"
@@ -76,6 +109,7 @@ class Config:
     telegram_env: str = ""  # optional: the assistant's .env with the Telegram bot token, if not found by itself
     limits: Limits = field(default_factory=Limits)
     guard: Guard = field(default_factory=Guard)
+    ict: Ict = field(default_factory=Ict)
 
     cap_named = False  # set by load(): the configuration itself names capital_cap_usdc (not a setting)
 
@@ -111,6 +145,11 @@ class Config:
         return self.state_path / "HALT"
 
     @property
+    def ict_halt_path(self):
+        """Written when the ICT book halts itself after a 25% loss; `ict enable` removes it. The daily book never reads it."""
+        return self.state_path / "ICT-HALT"
+
+    @property
     def reports_path(self):
         return self.state_path / "reports"
 
@@ -126,6 +165,7 @@ class Config:
         if self.network not in NETWORKS:
             raise ValueError(f"network must be one of {NETWORKS}, not {self.network!r}")
         check_setting(self.strategy)
+        self.ict.validate()
         if (not isinstance(self.capital_cap_usdc, (int, float)) or isinstance(self.capital_cap_usdc, bool)
                 or not math.isfinite(self.capital_cap_usdc)):
             raise ValueError("capital_cap_usdc must be a number")
@@ -163,7 +203,7 @@ def _merge(obj, data, where):
         if key not in names:
             raise ValueError(f"unknown setting {where}{key}")
         current = getattr(obj, key)
-        if isinstance(current, (Limits, Guard)):
+        if isinstance(current, (Limits, Guard, Ict)):
             if not isinstance(value, dict):
                 raise ValueError(f"{where}{key} must be a table")
             _merge(current, value, f"{where}{key}.")
