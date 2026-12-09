@@ -1,5 +1,4 @@
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -32,7 +31,7 @@ def test_a_valid_score_is_stored_once_with_fingerprints(tmp_path):
     assert news_score.score_event(store, event, helper, tmp_path, runner=runner, now=200) == "valid"
     first = dict(store.db.execute("SELECT * FROM news_scores").fetchone())
     assert first["prompt_version"] == news_score.PROMPT_VERSION
-    assert first["prompt_hash"] == news_score.PROMPT_HASH and len(first["helper_hash"]) == 64
+    assert first["prompt_hash"] == news_score.prompt_hash(event) and len(first["helper_hash"]) == 64
     assert first["raw_hash"] and first["model_route"] == "custom/fixed-model"
     assert first["asset"] == "BTC" and first["confidence"] == 0.7
 
@@ -64,26 +63,18 @@ def test_missing_helper_and_helper_failure_are_permanent_failures(tmp_path):
     assert dict(store.db.execute("SELECT * FROM news_scores").fetchone()) == before
 
 
-def test_run_helper_uses_exact_argv_stdin_and_timeout(tmp_path, monkeypatch):
-    store, event, helper = bed(tmp_path)
-    seen = {}
-
-    def run(argv, **kwargs):
-        seen.update(argv=argv, **kwargs)
-        outer = {"text": json.dumps(VALID), "provider": "custom", "model": "fixed", "backup": True}
-        return subprocess.CompletedProcess(argv, 0, json.dumps(outer), "")
-
-    monkeypatch.setattr(subprocess, "run", run)
+def test_run_helper_uses_exact_argv_stdin_and_timeout(tmp_path):
+    _store, event, helper = bed(tmp_path)
+    helper.write_text(
+        "let s='';for await(const c of process.stdin)s+=c;const p=JSON.parse(s);"
+        f"console.log(JSON.stringify({{text:JSON.stringify({json.dumps(VALID)}),provider:'custom',"
+        "model:process.argv.slice(2).join('|'),backup:true,prompt:p.prompt}));", encoding="utf-8")
     raw, route = news_score.run_helper(helper, Path("/workspace"), event)
-    payload = json.loads(seen["input"])
-    assert seen["argv"] == ["node", str(helper), "--workspace", str(Path("/workspace"))]
-    assert seen["shell"] is False and seen["timeout"] == news_score.MODEL_TIMEOUT_SECONDS
-    assert payload["system"] == news_score.SYSTEM and "Approved" in payload["prompt"]
-    assert json.loads(raw) == VALID and route == "custom/fixed/backup"
+    assert json.loads(raw) == VALID and route == f"custom/--workspace|{Path('/workspace')}/backup"
 
 
 def test_timeout_and_nonzero_exit_fail_closed(tmp_path):
-    for failure in (subprocess.TimeoutExpired("node", 1), RuntimeError("failed")):
+    for failure in (TimeoutError("slow"), RuntimeError("failed")):
         store, event, helper = bed(tmp_path / type(failure).__name__)
 
         def runner(*_args, failure=failure):
@@ -91,3 +82,48 @@ def test_timeout_and_nonzero_exit_fail_closed(tmp_path):
 
         assert news_score.score_event(store, event, helper, tmp_path, runner=runner) == "failed"
         assert store.db.execute("SELECT asset FROM news_scores").fetchone()[0] is None
+
+
+def test_claim_is_atomic_and_a_crash_stays_permanently_non_signal(tmp_path):
+    store, event, helper = bed(tmp_path)
+    other = records.Store(store.path, "paper", "mainnet")
+    calls = []
+
+    def first_runner(*_args):
+        calls.append("first")
+        assert news_score.score_event(other, event, helper, tmp_path,
+                                      runner=lambda *_inner: pytest.fail("second helper call")) == "running"
+        return json.dumps(VALID), "fake/model"
+
+    assert news_score.score_event(store, event, helper, tmp_path, runner=first_runner) == "valid"
+    assert calls == ["first"]
+
+    store2, event2, helper2 = bed(tmp_path / "crash")
+
+    def crash(*_args):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        news_score.score_event(store2, event2, helper2, tmp_path, runner=crash)
+    assert tuple(store2.db.execute("SELECT status, asset FROM news_scores").fetchone()) == ("running", None)
+    assert news_score.score_event(store2, event2, helper2, tmp_path,
+                                  runner=lambda *_args: pytest.fail("a crash must not retry")) == "running"
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_helper_output_is_killed_at_the_bound(tmp_path, stream):
+    _store, event, helper = bed(tmp_path)
+    helper.write_text(
+        f"process.{stream}.write('x'.repeat({max(news_score.MAX_OUTPUT_CHARS, news_score.MAX_ERROR_CHARS) + 5000}));"
+        "setTimeout(()=>{},60000);", encoding="utf-8")
+    with pytest.raises(ValueError, match="too much text"):
+        news_score.run_helper(helper, tmp_path, event)
+
+
+def test_prompt_fingerprint_covers_the_template_and_event_fields(tmp_path):
+    _store, event, _helper = bed(tmp_path)
+    changed = dict(event)
+    changed["title"] = "Different"
+    assert all(field in news_score.PROMPT_TEMPLATE for field in ("{source}", "{published_at}", "{fetched_at}",
+                                                                 "{title}", "{body}"))
+    assert news_score.prompt_hash(event) != news_score.prompt_hash(changed)

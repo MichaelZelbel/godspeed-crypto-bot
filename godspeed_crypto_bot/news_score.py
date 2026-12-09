@@ -9,11 +9,13 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 PROMPT_VERSION = "ai-news-event-v1"
 MAX_OUTPUT_CHARS = 20_000
+MAX_ERROR_CHARS = 8_000
 MAX_EVENTS_PER_RUN = 50
 MODEL_TIMEOUT_SECONDS = 130
 ASSETS = {"BTC", "ETH", "SOL", "NONE"}
@@ -30,7 +32,11 @@ SCHEMA = (
     '"direction":"negative|neutral|positive","novelty":0.0,"certainty":0.0,'
     '"horizon":"immediate|next_day|multi_day|irrelevant","confidence":0.0,"source_quality":0.0}'
 )
-PROMPT_HASH = hashlib.sha256(f"{PROMPT_VERSION}\0{SYSTEM}\0{SCHEMA}".encode()).hexdigest()
+PROMPT_TEMPLATE = (
+    "Required schema: {schema}\nSource: {source}\nPublished UTC seconds: {published_at}\n"
+    "First fetched UTC seconds: {fetched_at}\nTitle: {title}\nBody: {body}"
+)
+PROMPT_HASH = hashlib.sha256(f"{PROMPT_VERSION}\0{SYSTEM}\0{PROMPT_TEMPLATE}\0{SCHEMA}".encode()).hexdigest()
 
 
 def _sha(data: bytes | str) -> str:
@@ -45,11 +51,12 @@ def _helper_hash(path: Path) -> str | None:
 
 
 def prompt(event) -> str:
-    return (
-        f"Required schema: {SCHEMA}\n"
-        f"Source: {event['source']}\nPublished UTC seconds: {event['published_at']}\n"
-        f"First fetched UTC seconds: {event['fetched_at']}\nTitle: {event['title']}\nBody: {event['body']}"
-    )
+    return PROMPT_TEMPLATE.format(schema=SCHEMA, **{field: event[field] for field in
+                                                   ("source", "published_at", "fetched_at", "title", "body")})
+
+
+def prompt_hash(event) -> str:
+    return _sha(f"{PROMPT_HASH}\0{prompt(event)}")
 
 
 def _valid_score(value) -> dict:
@@ -66,18 +73,50 @@ def _valid_score(value) -> dict:
     return {**value, **{field: float(value[field]) for field in ("novelty", "certainty", "confidence", "source_quality")}}
 
 
+def _read_bounded(stream, limit, chunks, process, overflow):
+    total = 0
+    while True:
+        chunk = stream.read(4096)
+        if not chunk:
+            return
+        total += len(chunk)
+        if total > limit:
+            overflow.set()
+            process.kill()
+            return
+        chunks.append(chunk)
+
+
 def run_helper(helper: Path, workspace: Path, event) -> tuple[str, str | None]:
     payload = json.dumps({"system": SYSTEM, "prompt": prompt(event), "max_tokens": 500,
                           "timeout_ms": 120_000}, separators=(",", ":"))
-    result = subprocess.run(
-        ["node", str(helper), "--workspace", str(workspace)], input=payload, text=True, capture_output=True,
-        timeout=MODEL_TIMEOUT_SECONDS, check=False, shell=False,
+    process = subprocess.Popen(
+        ["node", str(helper), "--workspace", str(workspace)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, shell=False,
     )
-    stdout = result.stdout[:MAX_OUTPUT_CHARS]
-    if result.returncode != 0:
-        raise RuntimeError("the Godspeed model helper did not answer")
-    if len(result.stdout) > MAX_OUTPUT_CHARS:
+    stdout_chunks, stderr_chunks, output_overflow, error_overflow = [], [], threading.Event(), threading.Event()
+    readers = [threading.Thread(target=_read_bounded, args=(process.stdout, MAX_OUTPUT_CHARS, stdout_chunks,
+                                                            process, output_overflow), daemon=True),
+               threading.Thread(target=_read_bounded, args=(process.stderr, MAX_ERROR_CHARS, stderr_chunks,
+                                                            process, error_overflow), daemon=True)]
+    for reader in readers:
+        reader.start()
+    try:
+        process.stdin.write(payload.encode())
+        process.stdin.close()
+        process.wait(timeout=MODEL_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        raise
+    finally:
+        for reader in readers:
+            reader.join(timeout=2)
+    if output_overflow.is_set() or error_overflow.is_set():
         raise ValueError("the Godspeed model helper returned too much text")
+    stdout = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+    if process.returncode != 0:
+        raise RuntimeError("the Godspeed model helper did not answer")
     outer = json.loads(stdout)
     if not isinstance(outer, dict) or not isinstance(outer.get("text"), str):
         raise ValueError("the Godspeed model helper returned no text")
@@ -87,25 +126,33 @@ def run_helper(helper: Path, workspace: Path, event) -> tuple[str, str | None]:
     return outer["text"], route
 
 
-def _insert(store, event_id, scored_at, helper, helper_hash, raw_hash, route, status, detail, score=None):
+def _claim(store, event, scored_at, helper, helper_hash) -> bool:
+    cur = store.db.execute(
+        "INSERT OR IGNORE INTO news_scores(event_id, scored_at, prompt_version, prompt_hash, helper_path, "
+        "helper_hash, status, detail) VALUES (?,?,?,?,?,?,?,?)",
+        (event["id"], scored_at, PROMPT_VERSION, prompt_hash(event), str(helper), helper_hash, "running",
+         "the first scoring attempt was claimed"),
+    )
+    return cur.rowcount == 1
+
+
+def _finish(store, event_id, raw_hash, route, status, detail, score=None):
     score = score or {}
     store.db.execute(
-        "INSERT OR IGNORE INTO news_scores(event_id, scored_at, prompt_version, prompt_hash, helper_path, "
-        "helper_hash, raw_hash, model_route, status, detail, asset, event_type, direction, novelty, certainty, "
-        "horizon, confidence, source_quality) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (event_id, scored_at, PROMPT_VERSION, PROMPT_HASH, str(helper), helper_hash, raw_hash, route, status, detail,
-         score.get("asset"), score.get("event_type"), score.get("direction"), score.get("novelty"),
-         score.get("certainty"), score.get("horizon"), score.get("confidence"), score.get("source_quality")),
+        "UPDATE news_scores SET raw_hash=?, model_route=?, status=?, detail=?, asset=?, event_type=?, direction=?, "
+        "novelty=?, certainty=?, horizon=?, confidence=?, source_quality=? WHERE event_id=? AND status='running'",
+        (raw_hash, route, status, detail, score.get("asset"), score.get("event_type"), score.get("direction"),
+         score.get("novelty"), score.get("certainty"), score.get("horizon"), score.get("confidence"),
+         score.get("source_quality"), event_id),
     )
 
 
 def score_event(store, event, helper_path, workspace, runner=run_helper, now=None) -> str:
-    existing = store.db.execute("SELECT status FROM news_scores WHERE event_id=?", (event["id"],)).fetchone()
-    if existing:
-        return existing["status"]
     helper = Path(helper_path)
     helper_hash = _helper_hash(helper)
     scored_at = float(time.time() if now is None else now)
+    if not _claim(store, event, scored_at, helper, helper_hash):
+        return store.db.execute("SELECT status FROM news_scores WHERE event_id=?", (event["id"],)).fetchone()[0]
     raw_hash = route = None
     try:
         if helper_hash is None:
@@ -115,11 +162,11 @@ def score_event(store, event, helper_path, workspace, runner=run_helper, now=Non
             raise ValueError("the model answer is not bounded text")
         raw_hash = _sha(raw)
         score = _valid_score(json.loads(raw))
-        _insert(store, event["id"], scored_at, helper, helper_hash, raw_hash, route, "valid", None, score)
+        _finish(store, event["id"], raw_hash, route, "valid", None, score)
         return "valid"
     except Exception as exc:  # noqa: BLE001 - every outside-model failure is a permanent failed attempt
         detail = f"{type(exc).__name__}: {exc}"[:500]
-        _insert(store, event["id"], scored_at, helper, helper_hash, raw_hash, route, "failed", detail)
+        _finish(store, event["id"], raw_hash, route, "failed", detail)
         return "failed"
 
 
@@ -135,4 +182,4 @@ def score_unscored(store, helper_path, workspace, runner=run_helper, now=None, l
     return out
 
 
-__all__ = ["PROMPT_HASH", "PROMPT_VERSION", "prompt", "run_helper", "score_event", "score_unscored"]
+__all__ = ["PROMPT_HASH", "PROMPT_VERSION", "prompt", "prompt_hash", "run_helper", "score_event", "score_unscored"]
