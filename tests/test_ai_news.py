@@ -7,6 +7,16 @@ RSS = b"""<?xml version="1.0"?><rss><channel><item>
 <guid>event-1</guid><link>https://example.test/one</link><title>ETF approved</title>
 <description><![CDATA[<p>A first body.</p>]]></description><pubDate>Tue, 08 Dec 2026 10:00:00 GMT</pubDate>
 </item></channel></rss>"""
+COINTELEGRAPH = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+<channel><title>Cointelegraph.com News</title><link>https://cointelegraph.com</link>
+<atom:link href="https://cointelegraph.com/rss" rel="self" type="application/rss+xml"/>
+<item><title>Bitcoin network event</title><pubDate>Wed, 09 Dec 2026 13:30:00 +0000</pubDate>
+<atom:updated>Wed, 09 Dec 2026 12:23:44 +0000</atom:updated>
+<guid isPermaLink="true">https://cointelegraph.com/news/bitcoin-network-event</guid>
+<link><![CDATA[https://cointelegraph.com/news/bitcoin-network-event?utm_source=rss_feed]]></link>
+<description><![CDATA[<p>A current broad crypto news event.</p>]]></description>
+</item></channel></rss>"""
 ATOM = b"""<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>event-2</id>
 <link href="https://example.test/two"/><title>Network upgrade</title><summary>Upgrade done.</summary>
 <published>2026-12-08T11:00:00Z</published></entry></feed>"""
@@ -36,6 +46,40 @@ def test_rss_atom_and_statuspage_are_parsed(tmp_path):
     assert [r["source_id"] for r in rows] == ["event-2", "event-1", "inc-1"]
     assert rows[1]["body"] == "A first body."
     assert all(len(r["content_hash"]) == 64 for r in rows)
+
+
+def test_fixed_broad_crypto_source_is_the_reachable_cointelegraph_feed(tmp_path):
+    source = next(source for source in news.SOURCES if source.name == "cointelegraph")
+    assert source.url == "https://cointelegraph.com/rss"
+    assert all(source.name != "coindesk" for source in news.SOURCES)
+
+    s = store(tmp_path)
+    out = news.collect(s, (source,), lambda _source: COINTELEGRAPH, now=1_800_000_000)
+    assert out == {"sources": 1, "events": 1, "inserted": 1, "failed": 0}
+    row = s.db.execute("SELECT * FROM news_events").fetchone()
+    assert row["source"] == "cointelegraph"
+    assert row["source_id"] == "https://cointelegraph.com/news/bitcoin-network-event"
+    assert row["url"] == "https://cointelegraph.com/news/bitcoin-network-event?utm_source=rss_feed"
+    assert row["title"] == "Bitcoin network event"
+    assert row["body"] == "A current broad crypto news event."
+    assert row["published_at"] == 1796823000
+
+
+def test_replacing_the_fixed_feed_never_rewrites_historical_coindesk_failures(tmp_path):
+    s = store(tmp_path)
+    s.db.execute(
+        "INSERT INTO news_fetches(source,fetched_at,ok,status,detail) VALUES (?,?,?,?,?)",
+        ("coindesk", 100, 0, "failed", "HTTPError: HTTP Error 403: Forbidden"),
+    )
+    source = next(source for source in news.SOURCES if source.name == "cointelegraph")
+    assert news.collect(s, (source,), lambda _source: COINTELEGRAPH, now=200)["inserted"] == 1
+    rows = s.db.execute(
+        "SELECT source,fetched_at,ok,status,detail FROM news_fetches ORDER BY id"
+    ).fetchall()
+    assert [tuple(row) for row in rows] == [
+        ("coindesk", 100, 0, "failed", "HTTPError: HTTP Error 403: Forbidden"),
+        ("cointelegraph", 200, 1, "ok", '{"events": 1, "inserted": 1}'),
+    ]
 
 
 def test_the_first_copy_can_never_be_rewritten(tmp_path):

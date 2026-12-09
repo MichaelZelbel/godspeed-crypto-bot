@@ -47,7 +47,7 @@ class NewsEvent:
 
 
 SOURCES = (
-    FeedSource("coindesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
+    FeedSource("cointelegraph", "https://cointelegraph.com/rss"),
     FeedSource("decrypt", "https://decrypt.co/feed"),
     FeedSource("sec", "https://www.sec.gov/news/pressreleases.rss"),
     FeedSource("cftc", "https://www.cftc.gov/PressRoom/PressReleases", "cftc_html"),
