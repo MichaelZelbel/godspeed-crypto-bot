@@ -13,7 +13,7 @@ import json
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from . import ict_book, strategy_file
+from . import records, strategy_file
 from .ledger import MODEL_SLIPPAGE, PERP_FEE, SPOT_FEE
 from .names import DISPLAY_NAME
 
@@ -104,6 +104,10 @@ def _usd(x):
 
 def ict_doc(cfg, store, today: date):
     """The ICT test's numbers for the week to ``today`` and since its start; None when it has no records."""
+    if not records.ict_started(store.db, cfg.ict.mode, cfg.ict.network):
+        return None  # never switched on: the ICT code is not even loaded
+    from . import ict_book
+
     v = ict_book.view(store.db, cfg.ict.mode, cfg.ict.network)
     if v is None:
         return None
@@ -114,6 +118,8 @@ def ict_doc(cfg, store, today: date):
 
 
 def _ict_lines(doc):
+    from . import ict_book
+
     def line(title, s):
         r = "n/a" if s["average_r"] is None else f"{s['average_r']:+.2f} R"
         return (f"- {title}: {s['trades']} closed trades, {s['wins']} won, {s['losses']} lost, average {r} per trade, "

@@ -45,6 +45,7 @@ log = logging.getLogger(__name__)
 
 COINS = ("BTC", "ETH")
 MINUTE_MS = 60_000
+GAP_MS = 5 * MINUTE_MS  # a hole this long in the 1-minute candles is a stretch the exchange no longer has
 LOOKBACK_MS = 4 * 24 * 3_600_000  # 15-minute candles read for the setups: the previous day, today, the swing look-back
 FAILURES_BEFORE_ALERT = 15
 MIN_TRADES_FOR_VERDICT = 30
@@ -86,13 +87,26 @@ def utc_day(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).date().isoformat()
 
 
+@dataclass
+class Fetched:
+    """What one run read from the exchange BEFORE it took the trading lock: so a slow exchange never holds the
+    lock the daily book's guard needs."""
+
+    setups: list  # every setup the 15-minute candles show (the book decides which are new)
+    m1: dict  # coin -> closed 1-minute candles from where the coin's unfinished setups were last walked
+    gaps: dict  # coin -> 15-minute candles over a stretch the exchange no longer has 1-minute candles for
+    books: dict  # coin -> (bids, asks)
+
+
 class IctBook:
-    def __init__(self, cfg, store, market, notifier=None, clock=time.time, archive=None):
+    def __init__(self, cfg, store, market=None, notifier=None, clock=time.time, archive=None,
+                 market_factory=None):
         self.cfg, self.store, self.market, self.clock = cfg, store, market, clock
+        self.market_factory = market_factory or (lambda: mainnet_market())
         self.key = (cfg.ict.mode, cfg.ict.network)
         self.archive = archive or CandleArchive(cfg.state_dir)
         self.notifier = notifier or Notifier(replace(cfg, mode="paper", network=cfg.ict.network), store, clock)
-        self._books = {}
+        self.books = {}
         self._insts = None
 
     # ---- the book's own state
@@ -121,22 +135,25 @@ class IctBook:
         self.store.db.execute(f"UPDATE ict_trades SET {cols}, updated_at=? WHERE id=?",
                               (*fields.values(), time.time(), trade_id))
 
+    def _last_id(self):
+        return self.store.db.execute("SELECT COALESCE(MAX(id), 0) AS m FROM ict_trades").fetchone()["m"]
+
     def start(self, now_ms):
         """The book's starting money and moment, written at its first run (and rewritten, before it has ever
         traded, if the capital setting changed)."""
         st = self.get("start")
         capital = float(self.cfg.ict.capital_usdc)
         if st is None or (st["money"] != capital and not self.trades()):
-            st = {"ts_ms": now_ms, "money": capital, "day": utc_day(now_ms)}
+            st = {"ts_ms": now_ms, "money": capital, "day": utc_day(now_ms), "since_id": 0}
             self.put("start", st)
         return st
 
     def money(self):
-        """The book's money: its starting money plus the net result of every closed trade."""
+        """The book's money: its starting money plus the net result of every trade closed since that start."""
         st = self.get("start") or {"money": float(self.cfg.ict.capital_usdc)}
         row = self.store.db.execute(
             "SELECT COALESCE(SUM(pnl_usdc), 0) AS p FROM ict_trades WHERE mode=? AND network=? AND exit_ts IS NOT NULL "
-            "AND entry_ts IS NOT NULL", self.key).fetchone()
+            "AND entry_ts IS NOT NULL AND id>?", (*self.key, st.get("since_id", 0))).fetchone()
         return st["money"] + row["p"]
 
     def instrument(self, coin):
@@ -144,11 +161,31 @@ class IctBook:
             self._insts = self.market.instruments()
         return self._insts[(coin, "perp")]
 
+    def _restart(self, now_ms):
+        """`ict enable` after a halt leaves a note (root cannot open the records): the book then makes a new start,
+        written down: the money it has now, or the capital named in the note if it has never traded."""
+        path = self.cfg.ict_restart_path
+        if not path.exists():
+            return
+        try:
+            capital = (json.loads(path.read_text(encoding="utf-8") or "{}") or {}).get("capital")
+        except ValueError:
+            capital = None
+        self.close_everything("halted", "the ICT test started again", now_ms, prefer_marks=True)
+        traded = self.store.db.execute("SELECT 1 FROM ict_trades WHERE mode=? AND network=? AND entry_ts IS NOT NULL "
+                                       "LIMIT 1", self.key).fetchone()
+        money = float(capital) if capital and not traded else self.money()
+        old = self.get("start") or {}
+        self.put("start", {"ts_ms": now_ms, "money": money, "day": utc_day(now_ms), "since_id": self._last_id(),
+                           "restarted_from": old.get("ts_ms")})
+        self.put("failures", 0)
+        path.unlink(missing_ok=True)
+
     # ---- the run
 
     def run(self):
-        """One minute's work. Returns what it did; a run that fails is counted, and the 15th failure in a row
-        sends the one alert."""
+        """One minute's work. Returns what it did; a run that fails (reading the exchange included) is counted, and
+        the 15th failure in a row sends the one alert. The exchange is read BEFORE the trading lock is taken."""
         from . import bot  # not at the top: bot imports the page, which imports this module
 
         now_ms = ms_now(self.clock)
@@ -156,13 +193,24 @@ class IctBook:
             return {"status": "disabled"}
         if bot.halted(self.cfg):
             return {"status": "halted", "note": "the HALT file is there"}
-        if self.cfg.ict_halt_path.exists():
+        stopped = self.cfg.ict_halt_path.exists() and not self.cfg.ict_restart_path.exists()
+        if stopped and not self.trades("status IN ('waiting','open')"):
             return {"status": "halted", "note": self.cfg.ict_halt_path.read_text(encoding="utf-8").strip()}
+        try:
+            self.market = self.market or self.market_factory()
+            data = self._fetch(now_ms, books_only=stopped)
+        except Exception as exc:
+            self._failed(exc)
+            raise
         with bot.trading_lock(self.cfg, wait=False) as got:
             if not got:
                 return {"status": "skipped", "note": "another job is trading; the next minute catches up"}
             try:
-                out = self._run(now_ms)
+                if stopped:  # the halt stops new entries, never exits: whatever is still open is closed now
+                    self.close_everything("halted", "the ICT test is halted", now_ms, prefer_marks=True)
+                    out = {"status": "halted", "note": self.cfg.ict_halt_path.read_text(encoding="utf-8").strip()}
+                else:
+                    out = self._run(now_ms, data)
             except Exception as exc:
                 self._failed(exc)
                 raise
@@ -182,18 +230,16 @@ class IctBook:
                 "nothing while it fails; the other jobs are not affected.",
                 "Ask your assistant to look at why the ICT test fails.", window_hours=24 * 30)
 
-    def _run(self, now_ms):
-        start = self.start(now_ms)
-        new = self._find_new_setups(now_ms, start)
-        walked = self._walk(now_ms)
-        out = {"status": "ok", "new_setups": new, "steps": walked}
-        out.update(self._equity(now_ms, start))
-        return out
+    # ---- reading the exchange (no lock held)
 
-    # ---- 15-minute candles and setups
-
-    def _find_new_setups(self, now_ms, start):
-        new = 0
+    def _fetch(self, now_ms, books_only=False):
+        start = self.get("start")
+        start_ts = start["ts_ms"] if start else now_ms
+        setups, m1, gaps = [], {}, {}
+        books = {coin: self.market.l2_book(self.instrument(coin)) for coin in COINS}
+        if books_only:
+            return Fetched([], m1, gaps, books)
+        known = {(t["coin"], t["side"], t["variant"], t["shift_ts"]) for t in self.trades()}
         for coin in COINS:
             inst = self.instrument(coin)
             last = self.archive.last_open(coin)
@@ -201,11 +247,37 @@ class IctBook:
             fetched = self.market.intraday_candles(inst, "15m", first, now_ms)
             self.archive.append(coin, [c for c in fetched if c.t + ict.INTERVAL_MS <= now_ms])
             bars = self.archive.read(coin, now_ms - LOOKBACK_MS, now_ms)
-            for s in ict.find_setups(coin, bars, now_ms):
-                if s.shift_ts + ict.INTERVAL_MS < start["ts_ms"]:
-                    continue  # it came before the book existed
-                new += self._add_setup(s)
-        return new
+            found = ict.find_setups(coin, bars, now_ms)
+            setups += found
+            walked = [t["walked_to"] for t in self.trades("status IN ('waiting','open') AND coin=?", (coin,))]
+            walked += [s.shift_ts + ict.INTERVAL_MS for s in found
+                       if (s.coin, s.side, s.variant, s.shift_ts) not in known
+                       and s.shift_ts + ict.INTERVAL_MS >= start_ts]
+            if not walked:
+                continue
+            need = min(walked)
+            minutes = [c for c in self.market.intraday_candles(inst, "1m", need, now_ms) if c.t + MINUTE_MS <= now_ms]
+            m1[coin] = minutes
+            reached = minutes[0].t if minutes else (now_ms // MINUTE_MS) * MINUTE_MS
+            if reached - need > GAP_MS:
+                # the exchange keeps only its latest 5,000 candles: the stretch before them is walked over the
+                # 15-minute candles, the worst case first (see _step)
+                lo = -(-need // ict.INTERVAL_MS) * ict.INTERVAL_MS
+                gaps[coin] = [b for b in self.archive.read(coin, lo, reached) if b.t + ict.INTERVAL_MS <= reached]
+                log.warning("ICT test: no 1-minute candles from %s to %s; walked over 15-minute candles", need, reached)
+        return Fetched(setups, m1, gaps, books)
+
+    def _run(self, now_ms, data):
+        self.books = data.books
+        self._restart(now_ms)
+        start = self.start(now_ms)
+        new = sum(self._add_setup(s) for s in data.setups if s.shift_ts + ict.INTERVAL_MS >= start["ts_ms"])
+        out = {"status": "ok", "new_setups": new}
+        out["steps"], halted = self._walk(data)
+        if halted:
+            return {**out, "status": "halted"}
+        out.update(self._equity(now_ms, start))
+        return out
 
     def _add_setup(self, s):
         cur = self.store.db.execute(
@@ -217,36 +289,43 @@ class IctBook:
              ict.ny_date(s.shift_ts).isoformat(), "waiting", s.shift_ts + ict.INTERVAL_MS, time.time(), time.time()))
         return cur.rowcount
 
-    # ---- walking the setups over 1-minute candles
+    # ---- walking the setups over candles, both coins in one time order
 
-    def _walk(self, now_ms):
+    def _walk(self, data):
+        """Every unfinished setup over the candles it has not seen, oldest first, BTC and ETH together, so what one
+        coin's trade earned is in the money the other's next trade is sized on, and the 25% floor is checked after
+        every candle. Returns (steps, whether the book halted)."""
         steps = 0
         marks = self.get("marks", {}) or {}
-        for coin in COINS:
-            active = self.trades("status IN ('waiting','open') AND coin=?", (coin,))
-            if not active:
-                continue
-            first = min(t["walked_to"] for t in active)
-            minutes = [c for c in self.market.intraday_candles(self.instrument(coin), "1m", first, now_ms)
-                       if c.t + MINUTE_MS <= now_ms]
-            stuck = set()  # a trade whose order could not be sent waits where it is: later minutes never jump ahead
-            for c in minutes:
-                for t in self.trades("status IN ('waiting','open') AND coin=? AND walked_to<=?", (coin, c.t)):
-                    if t["id"] in stuck:
-                        continue
-                    with self.store.tx():
-                        if self._step(t, c):
-                            self.update(t["id"], walked_to=c.t + MINUTE_MS)
-                            steps += 1
-                        else:
-                            stuck.add(t["id"])
-                marks[coin] = c.close
+        items = []
+        for i, coin in enumerate(COINS):
+            items += [(c.t, i, coin, c, ict.INTERVAL_MS) for c in data.gaps.get(coin, [])]
+            items += [(c.t, i, coin, c, MINUTE_MS) for c in data.m1.get(coin, [])]
+        items.sort(key=lambda x: (x[0], x[1]))
+        stuck = set()  # a trade whose order could not be sent waits where it is: later candles never jump ahead
+        start = self.get("start")  # (made by _run before the walk)
+        for t, _i, coin, c, width in items:
+            for tr in self.trades("status IN ('waiting','open') AND coin=? AND walked_to<=?", (coin, t)):
+                if tr["id"] in stuck:
+                    continue
+                with self.store.tx():
+                    if self._step(tr, c, width):
+                        self.update(tr["id"], walked_to=c.t + width)
+                        steps += 1
+                    else:
+                        stuck.add(tr["id"])
+            marks[coin] = c.close
+            if self._below_floor(marks, start):
+                self.put("marks", marks)
+                self._halt_for_loss(c.t + width, marks, start)
+                return steps, True
         self.put("marks", marks)
-        return steps
+        return steps, False
 
-    def _step(self, t, c):
-        """Walk trade ``t`` over one 1-minute candle. False when an order could not be sent (the candle is tried
-        again next minute); True when the candle is done."""
+    def _step(self, t, c, width=MINUTE_MS):
+        """Walk trade ``t`` over one candle (1 or 15 minutes). False when an order could not be sent (the candle is
+        tried again next minute); True when the candle is done. A candle that reaches both the stop and the target
+        is the stop, and a candle that opens through the stop exits at its open (as ict.walk_trade does)."""
         sgn = 1.0 if t["side"] == "long" else -1.0
         reaches_stop = (c.low <= t["stop"]) if sgn > 0 else (c.high >= t["stop"])
         reaches_target = (c.high >= t["target"]) if sgn > 0 else (c.low <= t["target"])
@@ -266,6 +345,8 @@ class IctBook:
             if reaches_entry:
                 if not self._enter(t, c):
                     return False
+                if self.trade(t["id"])["status"] != "open":  # the limits said no: there is no position to stop out
+                    return True
                 if reaches_stop:  # filled and stopped within one candle: the worst case
                     return self._exit(self.trade(t["id"]), c.t, "lost", t["stop"], "stop")
                 return True
@@ -276,7 +357,8 @@ class IctBook:
         if c.t >= t["session_end_ts"]:
             return self._exit(t, c.t, "session_end", c.open, "the end of the session")
         if reaches_stop:
-            return self._exit(t, c.t, "lost", t["stop"], "stop")
+            through = min(c.open, t["stop"]) if sgn > 0 else max(c.open, t["stop"])
+            return self._exit(t, c.t, "lost", through, "stop")
         if reaches_target:
             return self._exit(t, c.t, "won", t["target"], "target")
         return True
@@ -331,9 +413,9 @@ class IctBook:
         return self._paper_fill(t, inst, is_buy, size, ref_px, purpose, ts_ms)
 
     def _book(self, inst):
-        if inst.coin not in self._books:
-            self._books[inst.coin] = self.market.l2_book(inst)
-        return self._books[inst.coin]
+        if inst.coin not in self.books:  # read before the lock whenever a run needs it; here only for flatten
+            self.books[inst.coin] = self.market.l2_book(inst)
+        return self.books[inst.coin]
 
     def _paper_fill(self, t, inst, is_buy, size, ref_px, purpose, ts_ms):
         bids, asks = self._book(inst)
@@ -353,42 +435,59 @@ class IctBook:
 
     # ---- equity, the 25% fall, flatten
 
-    def _equity(self, now_ms, start):
+    def _worth(self, marks):
+        """(money, equity): the money of closed trades, and with the open ones marked at ``marks``."""
         money = self.money()
-        marks = self.get("marks", {}) or {}
         unrealized = 0.0
         for t in self.trades("status='open'"):
             mark = marks.get(t["coin"], t["entry_px"])
-            unrealized += (1.0 if t["side"] == "long" else -1.0) * (mark - t["entry_px"]) * t["size"] - t["entry_fee"]
-        equity = money + unrealized
+            unrealized += (1.0 if t["side"] == "long" else -1.0) * (mark - t["entry_px"]) * t["size"] \
+                - (t["entry_fee"] or 0.0)
+        return money, money + unrealized
+
+    def _below_floor(self, marks, start):
+        floor = (1 - self.cfg.limits.drawdown_halt) * start["money"]
+        return self._worth(marks)[1] < floor
+
+    def _equity(self, now_ms, start):
+        marks = self.get("marks", {}) or {}
+        money, equity = self._worth(marks)
         self.store.db.execute(
             "INSERT INTO ict_equity(mode, network, day, money, equity) VALUES (?,?,?,?,?) "
             "ON CONFLICT(mode, network, day) DO UPDATE SET money=excluded.money, equity=excluded.equity",
             (*self.key, utc_day(now_ms), money, equity))
         out = {"money": round(money, 2), "equity": round(equity, 2)}
-        floor = (1 - self.cfg.limits.drawdown_halt) * start["money"]
-        if equity < floor:
-            self._halt_for_loss(now_ms, equity, floor, start["money"])
+        if self._below_floor(marks, start):  # (also the first look after a start made on a book that is already low)
+            self._halt_for_loss(now_ms, marks, start)
             out["status"] = "halted"
         return out
 
-    def _halt_for_loss(self, now_ms, equity, floor, start_money):
+    def _halt_for_loss(self, now_ms, marks, start):
+        """Tell the owner, stop new entries, then close what is open. If the closing fails, the next run closes
+        again while anything is open under the halt."""
+        money, equity = self._worth(marks)
+        floor = (1 - self.cfg.limits.drawdown_halt) * start["money"]
         reason = (f"{utc_day(now_ms)} the ICT test fell to {equity:.2f} USDC, below {floor:.2f} "
-                  f"({self.cfg.limits.drawdown_halt:.0%} under its start of {start_money:.2f})")
+                  f"({self.cfg.limits.drawdown_halt:.0%} under its start of {start['money']:.2f})")
+        self.notifier.alert(
+            f"ict-drawdown:{start['ts_ms']}", f"the ICT test stopped after a {self.cfg.limits.drawdown_halt:.0%} loss",
+            f"Its play money fell to {equity:.2f} USDC from {start['money']:.2f}; its trades are being closed and it "
+            "trades nothing more. The daily strategy is not affected.",
+            "Decide whether the ICT test should start again; it stays off until you switch it on again.",
+            window_hours=24 * 30)
         self.cfg.state_path.mkdir(parents=True, exist_ok=True)
         if not self.cfg.ict_halt_path.exists():
             self.cfg.ict_halt_path.write_text(reason + "\n", encoding="utf-8")
-        self.close_everything("halted", "the ICT test halted after its loss", now_ms)
-        self.notifier.alert(
-            "ict-drawdown", f"the ICT test stopped after a {self.cfg.limits.drawdown_halt:.0%} loss",
-            f"Its play money fell to {equity:.2f} USDC from {start_money:.2f}; its trades are closed and it trades "
-            "nothing more. The daily strategy is not affected.",
-            "Decide whether the ICT test should start again; it stays off until you switch it on again.",
-            window_hours=24 * 30)
+        try:
+            self.close_everything("halted", "the ICT test halted after its loss", now_ms, prefer_marks=True)
+        except Exception as exc:  # noqa: BLE001 - the next run tries again
+            log.warning("ICT test: could not close its trades after the halt (%s: %s); trying again next minute",
+                        type(exc).__name__, exc)
 
-    def close_everything(self, status, why, now_ms=None):
-        """Close every open trade at its coin's latest price and drop every waiting one. Used by flatten and the
-        25% halt. Returns how many trades were closed."""
+    def close_everything(self, status, why, now_ms=None, prefer_marks=False):
+        """Close every open trade at its coin's latest price (a mark first when ``prefer_marks``, else the exchange's
+        mid) and drop every waiting one. Used by flatten, the 25% halt, a restart and ``ict disable``. Returns how
+        many open trades were closed."""
         now_ms = now_ms or ms_now(self.clock)
         marks = self.get("marks", {}) or {}
         closed = 0
@@ -397,30 +496,34 @@ class IctBook:
                 if t["status"] == "waiting":
                     self.update(t["id"], status="cancelled_halt", exit_ts=now_ms, reason=why)
                     continue
-                ref = self._latest_price(t["coin"], marks)
-                if self._exit(t, now_ms, status, ref, why):
+                if self._exit(t, now_ms, status, self._latest_price(t, marks, prefer_marks), why):
                     closed += 1
         return closed
 
-    def _latest_price(self, coin, marks):
+    def _latest_price(self, t, marks, prefer_marks):
+        coin = t["coin"]
+        if prefer_marks and marks.get(coin):
+            return marks[coin]
         try:
             return float(self.market.mids()[coin])
         except Exception:  # noqa: BLE001 - the last candle's close is the next best price
-            return marks.get(coin) or self.trades("coin=? AND status='open'", (coin,))[0]["entry_px"]
+            return marks.get(coin) or t["entry_px"]
 
 
 # ---- what the commands call
 
 
 def run_once(cfg, store, notifier=None, market=None, clock=time.time):
-    """``ict run``. The market is mainnet's public data unless one is given (tests)."""
+    """``ict run``. The market is mainnet's public data unless one is given (tests); it is built inside the run, so
+    an exchange that cannot be reached counts as a failure like any other."""
     if not cfg.ict.enabled:
         return {"status": "disabled"}
-    return IctBook(cfg, store, market or mainnet_market(), notifier, clock).run()
+    return IctBook(cfg, store, market, notifier, clock, market_factory=lambda: mainnet_market()).run()
 
 
 def flatten(cfg, store, reason, market=None, clock=time.time, notifier=None):
-    """Close the ICT book's open trades (the daily ``flatten`` calls this). Returns how many were closed."""
+    """Close the ICT book's open trades and drop its waiting ones (the daily ``flatten`` calls this, and
+    ``ict close``, which ``ict disable`` runs first). Returns how many open trades were closed."""
     if not store.db.execute("SELECT 1 FROM ict_trades WHERE mode=? AND network=? AND status IN ('waiting','open') "
                             "LIMIT 1", (cfg.ict.mode, cfg.ict.network)).fetchone():
         return 0
@@ -465,7 +568,8 @@ def view(db, mode, network):
     if start is None:
         return None
     entered = [r for r in rows if r["entry_ts"] is not None]
-    money = start["money"] + sum(r["pnl_usdc"] or 0.0 for r in entered if r["exit_ts"] is not None)
+    money = start["money"] + sum(r["pnl_usdc"] or 0.0 for r in entered
+                                 if r["exit_ts"] is not None and r["id"] > start.get("since_id", 0))
     return {"start": start, "money": money, "rows": rows, "open": [r for r in rows if r["status"] == "open"],
             "waiting": [r for r in rows if r["status"] == "waiting"],
             "closed": [r for r in entered if r["exit_ts"] is not None], "equity": equity,

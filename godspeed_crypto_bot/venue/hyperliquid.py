@@ -155,9 +155,10 @@ class HyperliquidMarketData(MarketData):
     def intraday_candles(self, inst, interval, start_ms, end_ms):
         """1-minute or 15-minute candles with open time in [start_ms, end_ms], oldest first (candleSnapshot).
 
-        One request returns at most 5,000 candles, so a longer range is paged by time: whichever end of the
-        range the venue answers with, the request is narrowed to what is still missing until fewer than 5,000
-        come back (the history has ended) or the range is covered."""
+        Hyperliquid keeps only the latest 5,000 candles of each interval (about 52 days of 15 minutes, 3.5 days of
+        1 minute) and answers at most that many to one request: older candles cannot be had, whatever range is
+        asked, and the result then starts later than ``start_ms``. When a request is full, the range is narrowed
+        to what is still missing (whichever end the venue answered with) until fewer than 5,000 come back."""
         step = INTRADAY_MS.get(interval)
         if step is None:
             raise ValueError(f"interval must be one of {sorted(INTRADAY_MS)}, not {interval!r}")

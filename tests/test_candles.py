@@ -43,16 +43,16 @@ def test_the_archive_reads_back_what_ict_takes(tmp_path):
 
 
 class Rows:
-    """candleSnapshot as Hyperliquid answers it: at most 5,000 candles, the earliest or the latest of the range."""
+    """candleSnapshot as Hyperliquid answers it: only the latest 5,000 candles of an interval exist (about 52 days of
+    15 minutes, 3.5 days of 1 minute), whatever range is asked, and one request returns at most that many."""
 
-    def __init__(self, first, last, latest=True):
-        self.times = list(range(first, last + 1, STEP))
-        self.latest, self.calls = latest, []
+    def __init__(self, first, last):
+        self.times = list(range(first, last + 1, STEP))[-CANDLE_LIMIT:]
+        self.calls = []
 
     def candles_snapshot(self, name, interval, start, end):
         self.calls.append((name, interval, start, end))
-        inside = [t for t in self.times if start <= t <= end]
-        inside = inside[-CANDLE_LIMIT:] if self.latest else inside[:CANDLE_LIMIT]
+        inside = [t for t in self.times if start <= t <= end][-CANDLE_LIMIT:]
         return [{"t": t, "T": t + STEP - 1, "s": name, "i": interval, "o": "1", "c": "2", "h": "3", "l": "0.5",
                  "v": "7", "n": 4} for t in inside]
 
@@ -65,14 +65,31 @@ class Inst:
     name = "BTC"
 
 
-def test_intraday_candles_are_paged_by_time_whichever_end_the_exchange_answers_with():
-    n = CANDLE_LIMIT * 2 + 700
-    for latest in (True, False):
-        info = Rows(0, (n - 1) * STEP, latest)
-        out = md(info).intraday_candles(Inst, "15m", 0, (n - 1) * STEP)
-        assert [x.t for x in out] == list(range(0, n * STEP, STEP)), latest
-        assert len(info.calls) == 3
-        assert out[0].open == 1.0 and out[0].high == 3.0 and out[0].low == 0.5 and out[0].close_t == STEP - 1
+def test_a_range_longer_than_the_window_returns_only_the_latest_5000_and_stops():
+    n = CANDLE_LIMIT + 700
+    info = Rows(0, (n - 1) * STEP)
+    out = md(info).intraday_candles(Inst, "15m", 0, (n - 1) * STEP)
+    assert [x.t for x in out] == list(range(700 * STEP, n * STEP, STEP))  # the first 700 are gone from the exchange
+    assert len(info.calls) == 2  # the full window, then the earlier part: nothing there, so it stops
+    assert out[0].open == 1.0 and out[0].high == 3.0 and out[0].low == 0.5 and out[0].close_t == 700 * STEP + STEP - 1
+
+
+def test_paging_by_time_reaches_every_candle_of_a_window_the_exchange_answers_in_parts():
+    class Parts(Rows):
+        def candles_snapshot(self, name, interval, start, end):  # an exchange that answers 3 candles at a time
+            rows = super().candles_snapshot(name, interval, start, end)
+            return rows[-3:]
+
+    info = Parts(0, 7 * STEP)
+    info.times = info.times[-8:]
+    import godspeed_crypto_bot.venue.hyperliquid as hl
+
+    old, hl.CANDLE_LIMIT = hl.CANDLE_LIMIT, 3
+    try:
+        out = md(info).intraday_candles(Inst, "15m", 0, 7 * STEP)
+    finally:
+        hl.CANDLE_LIMIT = old
+    assert [x.t for x in out] == [t * STEP for t in range(8)]
 
 
 def test_a_range_where_the_history_ends_stops_there_and_a_short_range_is_one_request():

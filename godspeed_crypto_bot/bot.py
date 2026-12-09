@@ -21,7 +21,7 @@ import time
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 
-from . import godspeed, ict_book, outbox, page, records, safety, strategy_file
+from . import godspeed, outbox, page, records, safety, strategy_file
 from .data import DataNotReady, build_history, day_ms
 from .execution import Executor, Leg, plan_orders
 from .keys import LiveNotAllowed, live_problems, load_agent_key
@@ -650,6 +650,14 @@ def _shrink_pairs(cfg, venue, store, acct, day):
     return done
 
 
+def _ict_status(cfg, store):
+    if not cfg.ict.enabled and not records.ict_started(store.db, cfg.ict.mode, cfg.ict.network):
+        return {"enabled": False}  # never switched on: the ICT code (and its time zone files) is not even loaded
+    from . import ict_book
+
+    return ict_book.status_block(cfg, store)
+
+
 def status(cfg, store):
     """What the bot is doing, from its records only (no network)."""
     runs = [dict(r) for r in store.last_runs(limit=7)]
@@ -675,7 +683,7 @@ def status(cfg, store):
                                            (cfg.mode, cfg.network)).fetchone()[0],
         "guard_actions": store.db.execute("SELECT COUNT(*) FROM guard_actions WHERE mode=? AND network=?",
                                           (cfg.mode, cfg.network)).fetchone()[0],
-        "ict": ict_book.status_block(cfg, store),
+        "ict": _ict_status(cfg, store),
     }
 
 

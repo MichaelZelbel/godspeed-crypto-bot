@@ -570,6 +570,7 @@ dependencies = [
     { name = "hyperliquid-python-sdk" },
     { name = "numpy" },
     { name = "pandas" },
+    { name = "tzdata" },
 ]
 
 [package.dev-dependencies]
@@ -583,6 +584,7 @@ requires-dist = [
     { name = "hyperliquid-python-sdk", specifier = "==0.24.0" },
     { name = "numpy", specifier = "==2.5.3" },
     { name = "pandas", specifier = "==3.0.6" },
+    { name = "tzdata", specifier = "==2026.5" },
 ]
 
 [package.metadata.requires-dev]

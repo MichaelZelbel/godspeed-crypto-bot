@@ -550,3 +550,13 @@ class Store:
             "UPDATE invocations SET finished_at=?, exit_code=?, outcome=?, error=?, retries=? WHERE id=?",
             (time.time(), exit_code, json.dumps(outcome, default=str) if outcome is not None else None, error,
              json.dumps(retries, default=str) if retries else None, inv_id))
+
+
+def ict_started(db, mode, network):
+    """Whether the ICT book has ever started on these records (plain SQL: the daily paths ask this before they load
+    the ICT code, so a server that never switched the test on never needs it)."""
+    try:
+        return db.execute("SELECT 1 FROM ict_state WHERE mode=? AND network=? AND name='start'",
+                          (mode, network)).fetchone() is not None
+    except sqlite3.Error:
+        return False

@@ -139,11 +139,15 @@ a day and stops for the day after losing 2%. It halts itself, closes its trades 
 below its starting money, and tells you once if it fails 15 times in a row. Nothing else it does sends a message.
 `halt` stops it with everything else, and `flatten --yes` closes its open trades too.
 
+After a 25% halt it stays off until you run `ict enable` again, which gives it a new, written-down starting point
+(the money it has then). Hyperliquid keeps only its latest 5,000 candles of each kind (about 3.5 days of 1-minute
+ones), so after a longer stop it walks the missed stretch over 15-minute candles, assuming the worst (the stop first).
+
 It is off until you switch it on (the installer installs its timer but never starts it, and an update leaves it as it
 was). As root:
 
     godspeed-crypto-bot ict enable [--capital USDC]     # starts its timer: once a minute
-    godspeed-crypto-bot ict disable                     # stops the timer; its records stay
+    godspeed-crypto-bot ict disable                     # closes its open trades, stops the timer; its records stay
 
 The settings are the `[ict]` table of the configuration (`enabled`, `mode = "paper"`, `network`, `capital_usdc`; see
 `deploy/config.example.toml`). Real money for it is refused: `mode = "live"` with `network = "mainnet"` says "Real
