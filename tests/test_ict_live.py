@@ -730,3 +730,39 @@ def test_the_old_records_of_a_book_from_before_the_practice_exchange_get_the_new
     cols = {r[1] for r in s.db.execute("PRAGMA table_info(ict_trades)")}
     assert {"practice_pnl_usdc", "stop_state", "practice_synced"} <= cols
     s.close()
+
+
+def test_a_dropped_entry_in_a_candle_that_also_reaches_the_stop_does_not_crash_the_run(tmp_path, monkeypatch):
+    r = LiveRig(tmp_path / "live", monkeypatch, minutes={at(4, 50): (1006, 1006, 990, 1000)})
+    r.fake.order_hook = lambda o, name: {"error": "Insufficient margin to place order. asset=3"} if not o["r"] else None
+    start_and_find(r)
+    r.run(4, 51)
+    [t] = r.rows()
+    assert t["status"] == "not_entered" and r.sent("exit") == []
+    r.run(4, 52)  # and the next run is fine
+    r.store.close()
+
+
+def test_a_stop_left_resting_is_still_cancelled_while_the_book_is_halted(live):
+    live.fake.cancel_error = "Internal error"
+    start_and_find(live)
+    live.run(4, 51)
+    live.run(5, 11)
+    assert live.rows()[0]["stop_state"] == "resting"
+    live.cfg.state_path.mkdir(parents=True, exist_ok=True)
+    live.cfg.halt_path.write_text("halt")  # what flatten and halt write
+    live.fake.cancel_error = None
+    assert live.run(5, 12)["status"] == "halted"
+    assert live.rows()[0]["stop_state"] == "cancelled" and live.fake.resting == []
+
+
+def test_the_weeks_practice_line_counts_the_entries_the_exchange_did_not_fill(tmp_path, monkeypatch):
+    from datetime import date
+
+    r = LiveRig(tmp_path / "live", monkeypatch, minutes=FILL)
+    r.fake.order_hook = lambda o, name: {"error": "Insufficient margin to place order. asset=3"} if not o["r"] else None
+    start_and_find(r)
+    r.run(4, 51)
+    path, _ = report.weekly(r.cfg, r.store, today=date(2026, 1, 15), out_dir=r.cfg.state_path / "r")
+    assert json.loads(path.with_suffix(".json").read_text())["ict"]["practice"]["week"]["not_entered"] == 1
+    r.store.close()

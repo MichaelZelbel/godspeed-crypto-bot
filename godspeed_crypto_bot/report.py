@@ -116,7 +116,9 @@ def ict_doc(cfg, store, today: date):
     doc = {"started": v["start"]["day"], "starting_money": v["start"]["money"], "money": v["money"],
            "week": ict_book.stats(week), "all": v["totals"], "verdict": v["verdict"]}
     if cfg.ict.mode == "live":
-        doc["practice"] = {"week": ict_book.practice_stats(week), "all": v["practice"],
+        week_rows = [r for r in v["rows"] if r["exit_ts"] is not None and r["exit_ts"] >= since
+                     and (r["entry_ts"] is not None or r["status"] == "not_entered")]
+        doc["practice"] = {"week": ict_book.practice_stats(week_rows), "all": v["practice"],
                            "note": ict_book.DRIFT_SENTENCE}
     return doc
 

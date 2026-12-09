@@ -265,6 +265,21 @@ class IctBook:
                 self.put("failures", 0)
             return out
 
+    def _halted_cleanup(self):
+        """While halted nothing new is traded, but a safety stop left resting after its trade closed is still
+        cancelled (reduce-only orders are never opened here)."""
+        if not self.live or not self.trades("status NOT IN ('waiting','open') AND stop_state='resting'"):
+            return
+        from . import bot
+
+        try:
+            with bot.trading_lock(self.cfg, wait=False) as got:
+                if got:
+                    for t in self.trades("status NOT IN ('waiting','open') AND stop_state='resting'"):
+                        self._cancel_stop(t)
+        except keys.LiveNotAllowed:
+            pass  # the gate is shut: nothing is signed
+
     def _failed(self, exc):
         n = (self.get("failures", 0) or 0) + 1
         self.put("failures", n)
@@ -544,7 +559,7 @@ class IctBook:
             if remaining <= 0:
                 break
             mid = float(v.market.mids()[pinst.name])
-            if not reduce_only and remaining * mid < self.cfg.limits.min_order_usdc:
+            if not reduce_only and filled > 0 and remaining * mid < self.cfg.limits.min_order_usdc:
                 break  # what is left is under the minimum order: what filled stands
             limit = pinst.round_price(mid * (1 + slip) if is_buy else mid * (1 - slip))
             n = self._attempt_no(t["id"], purpose)
@@ -819,7 +834,7 @@ def flatten(cfg, store, reason, market=None, clock=time.time, notifier=None, pra
     if not store.db.execute("SELECT 1 FROM ict_trades WHERE mode=? AND network=? AND status IN ('waiting','open') "
                             "LIMIT 1", (cfg.ict.mode, cfg.ict.network)).fetchone():
         return 0
-    book = IctBook(cfg, store, market, notifier, clock, practice=practice, sleep=sleep)
+    book = IctBook(cfg, store, market or mainnet_market(), notifier, clock, practice=practice, sleep=sleep)
     return book.close_everything("flattened", f"flatten: {reason}")
 
 
