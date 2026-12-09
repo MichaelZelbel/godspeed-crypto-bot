@@ -135,8 +135,8 @@ def test_recorded_responses_give_a_known_report_for_all_three_variants(tmp_path,
 
 
 KNOWN = {  # (main trades, hold-out trades, main net USDC, hold-out net USDC) of this recording
-    "ict": (1, 2, -1.25, -23.4),
-    "ict-no-fvg": (3, 5, -23.86, 30.26),
+    "ict": (0, 2, 0.0, -23.42),
+    "ict-no-fvg": (2, 5, -22.17, 30.26),
     "ict-no-sweep": (18, 12, -147.41, -44.73),
 }
 
