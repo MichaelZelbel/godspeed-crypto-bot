@@ -211,7 +211,7 @@ def _validate_inputs(prices, trend_targets, carry_targets, funding_rates):
 
 
 def run_day(store, day: date, decision_ts: float, prices, trend_targets, carry_targets, funding_rates=None,
-            capital=2_000.0):
+            capital=2_000.0, reference_run_id=None):
     """Atomically claim and finish one paper day, or return the already-complete run."""
     funding_rates = dict(funding_rates or {})
     _validate_inputs(prices, trend_targets, carry_targets, funding_rates)
@@ -229,10 +229,11 @@ def run_day(store, day: date, decision_ts: float, prices, trend_targets, carry_t
         previous_cutoff = float(previous if previous is not None else decision_ts - 86_400)
         positive, adverse, score_ids = qualifying_scores(store, previous_cutoff, decision_ts)
         cur = store.db.execute(
-            "INSERT INTO news_book_runs(day, decision_ts, previous_cutoff, prices, trend_targets, carry_targets, "
+            "INSERT INTO news_book_runs(day, decision_ts, previous_cutoff, reference_strategy, reference_run_id, "
+            "prices, trend_targets, carry_targets, "
             "funding_rates, positive_assets, adverse_assets, score_ids, status, created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (str(day), decision_ts, previous_cutoff, json.dumps(prices, sort_keys=True),
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (str(day), decision_ts, previous_cutoff, "mix", reference_run_id, json.dumps(prices, sort_keys=True),
              json.dumps(trend_targets, sort_keys=True), json.dumps(carry_targets, sort_keys=True),
              json.dumps(funding_rates, sort_keys=True), json.dumps(sorted(positive)), json.dumps(sorted(adverse)),
              json.dumps(score_ids), "running", time.time()),
@@ -334,7 +335,8 @@ def snapshot(store, latest=20):
         "JOIN (SELECT source, MAX(id) AS id FROM news_fetches GROUP BY source) latest ON latest.id=f.id "
         "ORDER BY f.source").fetchall()]
     runs = [dict(row) for row in db.execute(
-        "SELECT id, day, decision_ts, previous_cutoff, prices, trend_targets, carry_targets, funding_rates, "
+        "SELECT id, day, decision_ts, previous_cutoff, reference_strategy, reference_run_id, prices, trend_targets, "
+        "carry_targets, funding_rates, "
         "positive_assets, adverse_assets, score_ids, status, created_at, finished_at, error "
         "FROM news_book_runs ORDER BY day DESC LIMIT ?", (limit,)).fetchall()]
     paper_decisions = [dict(row) for row in db.execute(

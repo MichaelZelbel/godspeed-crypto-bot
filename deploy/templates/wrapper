@@ -30,7 +30,14 @@ for a in "$@"; do
   prev="$a"
 done
 if [ "$ai_news" = "collect-score" ]; then
-  exec env PYTHONPATH="$CODE" "$PY" -m godspeed_crypto_bot.cli "$@"
+  exec systemd-run --quiet --wait --pipe --collect --service-type=exec \
+    -p Group=@NAME@ \
+    -p WorkingDirectory="$STATE" -p Environment=PYTHONPATH="$CODE" \
+    -p NoNewPrivileges=true -p PrivateTmp=true -p ProtectHome=read-only -p ProtectSystem=strict \
+    -p ProtectKernelTunables=true -p ProtectControlGroups=true \
+    -p InaccessiblePaths=/etc/credstore.encrypted -p ReadWritePaths="$STATE" -p UMask=0007 \
+    -p RestrictAddressFamilies="AF_INET AF_INET6 AF_UNIX" -p MemoryMax=768M -p CPUQuota=50% \
+    "$PY" -m godspeed_crypto_bot.cli "$@"
 fi
 if [ "$ai_news" = "run" ]; then
   exec systemd-run --quiet --wait --pipe --collect --service-type=exec \

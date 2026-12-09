@@ -18,6 +18,7 @@ ProtectHome=read-only
 ProtectSystem=strict
 ProtectKernelTunables=true
 ProtectControlGroups=true
+InaccessiblePaths=/etc/credstore.encrypted
 ReadWritePaths=@STATE@
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 MemoryMax=768M

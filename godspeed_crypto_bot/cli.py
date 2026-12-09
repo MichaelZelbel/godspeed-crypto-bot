@@ -564,13 +564,16 @@ def _dispatch(args, cfg, store, notifier, rec=None):
         _print(rec["outcome"])
         return 0
     if cmd == "ai-news" and args.action == "run":
+        now = datetime.now(timezone.utc)
         row = store.db.execute(
-            "SELECT decision FROM runs WHERE mode=? AND network=? AND status IN ('complete','halted') "
-            "AND decision IS NOT NULL ORDER BY day DESC LIMIT 1", (store.mode, store.network)).fetchone()
+            "SELECT id, decision FROM runs WHERE day=? AND kind='daily' AND mode=? AND network=? AND status='complete' "
+            "AND decision IS NOT NULL LIMIT 1", (str(now.date()), store.mode, store.network)).fetchone()
         if row is None:
-            raise DataNotReady("the unchanged daily mix has no completed decision to copy yet")
+            raise DataNotReady("today's unchanged daily mix has no completed decision to copy yet")
         decision = json.loads(row["decision"])
         books = decision.get("books_after") or {}
+        if books.get("strategy") != "mix":
+            raise DataNotReady("today's completed decision is not the fixed unchanged mix")
         scale = float(decision.get("scale", 0.0))
         trend_book = (books.get("trend") or {}).get("q") or {}
         carry_book = books.get("carry") or {}
@@ -580,7 +583,6 @@ def _dispatch(args, cfg, store, notifier, rec=None):
         carry_targets = {asset: {"perp": float(carry_perp.get(asset, 0.0)) * scale,
                                   "spot": float(carry_spot.get(asset, 0.0)) * scale}
                          for asset in news_book.ASSETS}
-        now = datetime.now(timezone.utc)
         market = HyperliquidMarketData("mainnet")
         mids = market.mids()
         marks = market.perp_marks()
@@ -593,6 +595,7 @@ def _dispatch(args, cfg, store, notifier, rec=None):
                          for asset in news_book.ASSETS}
         rec["outcome"] = news_book.run_day(
             store, now.date(), now.timestamp(), prices, trend_targets, carry_targets, funding_rates,
+            reference_run_id=row["id"],
         )
         _print(rec["outcome"])
         return 0

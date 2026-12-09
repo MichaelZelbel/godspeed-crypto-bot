@@ -155,6 +155,7 @@ systemd-analyze verify /etc/systemd/system/$NAME-*.service >/dev/null 2>&1 && pa
 grep -q "ImportCredential=$NAME" /etc/systemd/system/$NAME-daily.service && grep -q "ReadWritePaths=$STATE" /etc/systemd/system/$NAME-daily.service \
   && grep -q "^User=$NAME" /etc/systemd/system/$NAME-daily.service && pass "hardening kept: own user, ReadWritePaths, ImportCredential" || fail "hardening lost"
 grep -q "^ProtectHome=read-only" /etc/systemd/system/$NAME-ai-news-score.service \
+  && grep -q "^InaccessiblePaths=/etc/credstore.encrypted" /etc/systemd/system/$NAME-ai-news-score.service \
   && ! grep -q "ImportCredential" /etc/systemd/system/$NAME-ai-news-score.service \
   && ! grep -q "^User=$NAME" /etc/systemd/system/$NAME-ai-news-score.service \
   && pass "news scoring is root-only and receives no exchange credential" || fail "news scoring privilege boundary"

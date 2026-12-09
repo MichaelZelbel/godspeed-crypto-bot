@@ -30,6 +30,7 @@ def daily_decision(store, day):
     decision = {
         "scale": 2.0,
         "books_after": {
+            "strategy": "mix",
             "trend": {"q": {"BTC": 1.0, "ETH": -2.0}},
             "carry": {"perp_q": {"SOL": -3.0}, "spot_q": {"SOL": 3.0}},
         },
@@ -64,7 +65,24 @@ def test_paper_command_copies_separate_strategy_books_and_public_marks(tmp_path,
     assert json.loads(run["carry_targets"])["SOL"] == {"perp": -6.0, "spot": 6.0}
     assert json.loads(run["prices"])["BTC"] == {"perp": 100.0, "spot": 99.0}
     assert json.loads(run["funding_rates"]) == {"BTC": 0.001, "ETH": -0.002, "SOL": 0.003}
+    assert run["reference_strategy"] == "mix" and run["reference_run_id"] is not None
     assert "complete" in capsys.readouterr().out
+
+
+def test_paper_command_never_reuses_yesterday_or_labels_another_strategy_as_mix(tmp_path, monkeypatch):
+    store = store_at(tmp_path)
+    daily_decision(store, date.today() - timedelta(days=1))
+    monkeypatch.setattr(cli, "HyperliquidMarketData", lambda _network: Market())
+    cfg = config.Config(state_dir=str(tmp_path)).validate()
+    args = SimpleNamespace(command="ai-news", action="run")
+    with pytest.raises(cli.DataNotReady, match="today's unchanged daily mix"):
+        cli._dispatch(args, cfg, store, None, {})
+    today, _fresh = store.start_run(date.today())
+    bad = {"scale": 1.0, "books_after": {"strategy": "trend", "trend": {"q": {}},
+                                          "carry": {"perp_q": {}, "spot_q": {}}}}
+    store.update_run(today["id"], status="complete", finished_at=1.0, decision=bad, summary={})
+    with pytest.raises(cli.DataNotReady, match="not the fixed unchanged mix"):
+        cli._dispatch(args, cfg, store, None, {})
 
 
 def test_collect_score_is_root_only_and_uses_installed_helper(tmp_path, monkeypatch):
@@ -99,10 +117,10 @@ def audit_fixture(store):
     for offset in range(90):
         day = start + timedelta(days=offset)
         run = store.db.execute(
-            "INSERT INTO news_book_runs(day,decision_ts,previous_cutoff,prices,trend_targets,carry_targets,"
+            "INSERT INTO news_book_runs(day,decision_ts,previous_cutoff,reference_strategy,prices,trend_targets,carry_targets,"
             "funding_rates,positive_assets,adverse_assets,score_ids,status,created_at,finished_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (str(day), float(offset + 1), float(offset), "{}", "{}", "{}", "{}", "[]", "[]", "[]",
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (str(day), float(offset + 1), float(offset), "mix", "{}", "{}", "{}", "{}", "[]", "[]", "[]",
              "complete", 1.0, 2.0),
         ).lastrowid
         reference = 100.0
@@ -164,7 +182,9 @@ def test_installer_units_keep_the_privilege_boundary_and_uninstall_them():
     wrapper = (ROOT / "deploy/templates/wrapper").read_text(encoding="utf-8")
     installer = (ROOT / "install.sh").read_text(encoding="utf-8")
     assert "ImportCredential" not in score and "User=@NAME@" not in score and "ProtectHome=read-only" in score
+    assert "InaccessiblePaths=/etc/credstore.encrypted" in score
     assert "User=@NAME@" in paper and "ImportCredential" not in paper and "ProtectHome=true" in paper
     assert 'ai_news="collect-score"' in wrapper and 'ai_news="run"' in wrapper
+    assert "InaccessiblePaths=/etc/credstore.encrypted" in wrapper
     assert "ai-news-score ai-news-paper" in installer
     assert {"ai-news-score", "ai-news-paper"}.issubset(uninstall.UNIT_KINDS)

@@ -374,6 +374,8 @@ CREATE TABLE IF NOT EXISTS news_book_runs (
     day TEXT NOT NULL UNIQUE,
     decision_ts REAL NOT NULL,
     previous_cutoff REAL NOT NULL,
+    reference_strategy TEXT NOT NULL,
+    reference_run_id INTEGER,
     prices TEXT NOT NULL,
     trend_targets TEXT NOT NULL,
     carry_targets TEXT NOT NULL,
