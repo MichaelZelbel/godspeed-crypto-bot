@@ -479,8 +479,7 @@ def test_real_money_for_the_ict_test_is_refused_with_its_sentence(tmp_path):
     p.write_text('[ict]\nmode = "live"\nnetwork = "mainnet"\n')
     with pytest.raises(ValueError, match="Real money for the ICT test is not offered in this version."):
         config.load(p)
-    with pytest.raises(ValueError, match="paper only in this version"):  # the practice exchange comes with a later ticket
-        config.Ict(mode="live", network="testnet").validate()
+    config.Ict(mode="live", network="testnet").validate()  # the practice exchange is allowed (tests/test_ict_live.py)
     for bad in ({"mode": "nonsense"}, {"network": "moon"}, {"capital_usdc": 0}, {"capital_usdc": True},
                 {"enabled": "yes"}):
         with pytest.raises(ValueError):

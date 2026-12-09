@@ -32,9 +32,11 @@ target_leverage = 2.5
 
 # The ICT test: a second book of its own that trades the ICT setup on Bitcoin and Ether, on paper, once a minute.
 # Off unless you switch it on: godspeed-crypto-bot ict enable [--capital USDC]  (and: ict disable). It never touches
-# the daily strategy above. Its decisions always come from mainnet prices; "live" is refused in this version.
+# the daily strategy above. Its decisions always come from mainnet prices. "live" sends its orders to the practice
+# exchange (testnet) with play money, only after its own go-live (godspeed-crypto-bot go-live --ict); real money is refused.
 # [ict]
 # enabled = false
-# mode = "paper"             # paper only for now
-# network = "testnet"        # where its orders would go when it trades for real (never mainnet)
+# mode = "paper"             # "paper", or "live" = orders on the practice exchange (needs network = "testnet")
+# network = "testnet"        # where its orders go when it is live (never mainnet)
+# master_address = ""        # the practice account, if it is not the master_address above
 # capital_usdc = 1000        # its own starting play money
