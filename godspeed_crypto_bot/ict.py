@@ -1,9 +1,12 @@
-"""The ICT setup as pure arithmetic: 15-minute candles in, setups and their outcomes out.
+"""The ICT setup as pure arithmetic: 5-minute candles in, setups and their outcomes out.
 
 Nothing in this module knows about an exchange, a key, the network, the disk or a clock (the current time is an
 argument). It imports nothing from ``venue/``. Candles are any objects with ``t`` (open time, milliseconds since
-the epoch, UTC), ``open``, ``high``, ``low`` and ``close``; ``Bar`` is the plain one. A 15-minute candle is closed
-when ``t + 15 minutes <= now_ts``; only closed candles are ever used. Every time is read in New York time
+the epoch, UTC), ``open``, ``high``, ``low`` and ``close``; ``Bar`` is the plain one. A candle is closed when
+``t + its length <= now_ts``; only closed candles are ever used. The candle length is ONE argument (``interval_ms``):
+5 minutes is the rule the book trades, and 15 minutes is kept only so the past test can compare. Every rule below is
+counted in candles, so only the minutes behind a count change with the length; the sessions, the entry window and the
+session end are clock times and do not. Every time is read in New York time
 (``zoneinfo`` America/New_York), never in the machine's time zone, so daylight saving is followed and the result
 does not depend on where the code runs.
 
@@ -11,8 +14,9 @@ The rules, in plain words, for a long setup (a short setup is the exact mirror i
 -------------------------------------------------------------------------------------
 
 * Days: New York calendar days. Setups only on Monday to Friday, by the New York date of the shift candle.
-* Previous day's levels: the highest high and lowest low of the 15-minute candles of the previous New York
-  calendar day. If that day has fewer than 90 of its 96 candles, there are no setups that day.
+* Previous day's levels: the highest high and lowest low of the candles of the previous New York calendar day.
+  If that day has fewer than 15/16 of its candles (270 of 288 on 5 minutes, 90 of 96 on 15), there are no setups
+  that day.
 * Sessions, decided by the structure-shift candle's CLOSE time: London [02:00, 05:00), New York [07:00, 10:00).
 * Sweep: a closed candle whose low is below the previous day's low (short: whose high is above the previous
   day's high). The sweep candle is on the same New York day as the shift candle (at or after 00:00 New York)
@@ -43,8 +47,8 @@ Variants, the same code path, chosen by an argument:
   a fair value gap among the 8 candles before the shift candle and the shift candle, inside a session, with no
   sweep needed; the stop is the lowest low of the 8 candles before the shift candle, minus 0.05%.
 
-Timestamps in ``Setup`` (``sweep_ts``, ``shift_ts``) are candle OPEN times; the shift candle closes 15 minutes
-later. ``find_setups`` decides candle by candle in time order, so the same candles cut at an earlier ``now_ts``
+Timestamps in ``Setup`` (``sweep_ts``, ``shift_ts``) are candle OPEN times; the shift candle closes one candle
+length (``Setup.interval_ms``) later. ``find_setups`` decides candle by candle in time order, so the same candles cut at an earlier ``now_ts``
 never show a setup that needs later candles, and every setup it shows stays in the result when more candles
 arrive.
 
@@ -63,9 +67,10 @@ from zoneinfo import ZoneInfo
 
 NY = ZoneInfo("America/New_York")
 
-INTERVAL_MS = 15 * 60 * 1000
-CANDLES_PER_DAY = 96
-MIN_DAY_CANDLES = 90
+CANDLE_MS = {"5m": 5 * 60 * 1000, "15m": 15 * 60 * 1000}
+BOOK_CANDLES = "5m"  # what the book trades; "15m" is only for the past test's comparison
+BOOK_INTERVAL_MS = CANDLE_MS[BOOK_CANDLES]
+DAY_MS = 24 * 3_600_000
 SWING_LOOKBACK = 32
 SHIFT_WINDOW = 8
 ENTRY_WINDOW_MS = 60 * 60 * 1000
@@ -104,6 +109,7 @@ class Setup:
     entry_until_ts: int  # a candle opening at or after this can no longer fill the entry
     session_end_ts: int  # 16:00 New York on the setup's day
     fvg: tuple[float, float] | None  # (low, high) of the gap, None for "ict-no-fvg"
+    interval_ms: int = BOOK_INTERVAL_MS  # the candle length it was found on (the shift candle closes this later)
 
 
 @dataclass(frozen=True)
@@ -177,39 +183,48 @@ def _day_summary(bars: Iterable) -> dict:
     return out
 
 
-def _levels(summary: dict, ny_day: date):
+def candles_per_day(interval_ms: int) -> int:
+    return DAY_MS // interval_ms
+
+
+def min_day_candles(interval_ms: int) -> int:
+    """A day needs 15/16 of its candles (90 of 96 on 15 minutes, 270 of 288 on 5)."""
+    return candles_per_day(interval_ms) * 15 // 16
+
+
+def _levels(summary: dict, ny_day: date, interval_ms: int):
     cur = summary.get(ny_day - timedelta(days=1))
-    if cur is None or cur[0] < MIN_DAY_CANDLES:
+    if cur is None or cur[0] < min_day_candles(interval_ms):
         return None
     return cur[1], cur[2]
 
 
-def previous_day_levels(candles, ny_day: date):
-    """(high, low) of the New York calendar day before ``ny_day``, from its 15-minute candles, or None when that
-    day has fewer than 90 of its 96 candles."""
-    return _levels(_day_summary(candles), ny_day)
+def previous_day_levels(candles, ny_day: date, interval_ms: int = BOOK_INTERVAL_MS):
+    """(high, low) of the New York calendar day before ``ny_day``, from its candles, or None when that day has
+    fewer than 15/16 of its candles (270 of 288 on 5 minutes)."""
+    return _levels(_day_summary(candles), ny_day, interval_ms)
 
 
 # ---------------------------------------------------------------------------------------------
 # Finding setups
 
 
-def _prepare(candles, now_ts: int) -> list:
+def _prepare(candles, now_ts: int, interval_ms: int) -> list:
     by_t = {}
     for b in candles:
-        if b.t + INTERVAL_MS <= now_ts:
+        if b.t + interval_ms <= now_ts:
             by_t[b.t] = b
     return [by_t[t] for t in sorted(by_t)]
 
 
-def _swing_level(v: list, upto: int):
+def _swing_level(v: list, upto: int, interval_ms: int):
     """The most recent confirmed swing high (in the working direction) whose second later candle is at or before
     index ``upto``, looking back at most 32 candles. v rows are (t, open, high, low, close)."""
     lowest = max(2, upto - SWING_LOOKBACK)
     for j in range(upto - 2, lowest - 1, -1):
-        if v[upto][0] - v[j][0] > SWING_LOOKBACK * INTERVAL_MS:
+        if v[upto][0] - v[j][0] > SWING_LOOKBACK * interval_ms:
             break
-        if v[j + 2][0] - v[j - 2][0] != 4 * INTERVAL_MS:
+        if v[j + 2][0] - v[j - 2][0] != 4 * interval_ms:
             continue
         h = v[j][2]
         if h > v[j - 2][2] and h > v[j - 1][2] and h > v[j + 1][2] and h > v[j + 2][2]:
@@ -217,7 +232,7 @@ def _swing_level(v: list, upto: int):
     return None
 
 
-def _scan(coin, bars, side, variant):
+def _scan(coin, bars, side, variant, interval_ms):
     """One side of one variant. Works in a mirrored price space for shorts (every price negated), so the one
     set of comparisons below is the long rule and the mirror image for free; prices handed out are real."""
     sign = 1.0 if side == "long" else -1.0
@@ -242,7 +257,7 @@ def _scan(coin, bars, side, variant):
         day = days[k]
         if day.weekday() >= 5:
             return reject(s, k, "weekend")
-        if not in_session(v[k][0] + INTERVAL_MS):
+        if not in_session(v[k][0] + interval_ms):
             return reject(s, k, "outside_session")
         fvg = None
         if variant == "ict-no-fvg":
@@ -270,23 +285,24 @@ def _scan(coin, bars, side, variant):
         target = entry + TARGET_R * (entry - stop)
         level = None
         if s is not None:
-            hi, lo = _levels(summary, days[s])
+            hi, lo = _levels(summary, days[s], interval_ms)
             level = lo if side == "long" else hi
         setups.append(Setup(
             coin=coin, side=side, variant=variant, sweep_ts=v[s][0] if s is not None else None,
             shift_ts=v[k][0], level=level, entry=entry, stop=stop, target=target,
-            entry_until_ts=v[k][0] + INTERVAL_MS + ENTRY_WINDOW_MS, session_end_ts=session_end_ts(day), fvg=fvg,
+            entry_until_ts=v[k][0] + interval_ms + ENTRY_WINDOW_MS, session_end_ts=session_end_ts(day), fvg=fvg,
+            interval_ms=interval_ms,
         ))
         return setups[-1]
 
     if variant == "ict-no-sweep":
         for k in range(SHIFT_WINDOW, n):
-            if v[k][0] - v[k - SHIFT_WINDOW][0] != SHIFT_WINDOW * INTERVAL_MS:
+            if v[k][0] - v[k - SHIFT_WINDOW][0] != SHIFT_WINDOW * interval_ms:
                 continue
-            level_w = _swing_level(v, k - 1)
+            level_w = _swing_level(v, k - 1, interval_ms)
             if level_w is None or not (v[k][4] > level_w >= v[k - 1][4]):
                 continue
-            if _levels(summary, days[k]) is None:
+            if _levels(summary, days[k], interval_ms) is None:
                 continue
             evaluate(None, k)
         return setups, rejections
@@ -296,16 +312,16 @@ def _scan(coin, bars, side, variant):
     swings: dict = {}
     for k in range(1, n):
         for s in range(max(0, k - SHIFT_WINDOW), k):
-            if s <= last_shift or s in done or v[k][0] - v[s][0] != (k - s) * INTERVAL_MS or days[s] != days[k]:
+            if s <= last_shift or s in done or v[k][0] - v[s][0] != (k - s) * interval_ms or days[s] != days[k]:
                 continue
-            levels = _levels(summary, days[s])
+            levels = _levels(summary, days[s], interval_ms)
             if levels is None:
                 continue
             prev_level_w = sign * (levels[1] if side == "long" else levels[0])
             if not v[s][3] < prev_level_w:  # not a sweep
                 continue
             if s not in swings:
-                swings[s] = _swing_level(v, s)
+                swings[s] = _swing_level(v, s, interval_ms)
             swing_w = swings[s]
             if swing_w is None:
                 done.add(s)
@@ -322,15 +338,18 @@ def _scan(coin, bars, side, variant):
     return setups, rejections
 
 
-def find_setups_with_rejections(coin, candles, now_ts: int, variant: str = "ict"):
+def find_setups_with_rejections(coin, candles, now_ts: int, variant: str = "ict",
+                                interval_ms: int = BOOK_INTERVAL_MS):
     """Like ``find_setups`` but also returns the recorded reasons (``Rejection``) why a look found no setup."""
     if variant not in VARIANTS:
         raise ValueError(f"unknown variant {variant!r}; use one of {VARIANTS}")
-    bars = _prepare(candles, now_ts)
+    if interval_ms not in CANDLE_MS.values():
+        raise ValueError(f"unknown candle length {interval_ms!r}; use one of {sorted(CANDLE_MS.values())}")
+    bars = _prepare(candles, now_ts, interval_ms)
     setups: list[Setup] = []
     rejections: list[Rejection] = []
     for side in ("long", "short"):
-        s, r = _scan(coin, bars, side, variant)
+        s, r = _scan(coin, bars, side, variant, interval_ms)
         setups += s
         rejections += r
     setups.sort(key=lambda x: (x.shift_ts, x.side))
@@ -338,9 +357,9 @@ def find_setups_with_rejections(coin, candles, now_ts: int, variant: str = "ict"
     return setups, rejections
 
 
-def find_setups(coin, candles, now_ts: int, variant: str = "ict") -> list[Setup]:
+def find_setups(coin, candles, now_ts: int, variant: str = "ict", interval_ms: int = BOOK_INTERVAL_MS) -> list[Setup]:
     """Every setup whose structure shift closed at or before ``now_ts``, using only candles closed by then."""
-    return find_setups_with_rejections(coin, candles, now_ts, variant)[0]
+    return find_setups_with_rejections(coin, candles, now_ts, variant, interval_ms)[0]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -348,11 +367,11 @@ def find_setups(coin, candles, now_ts: int, variant: str = "ict") -> list[Setup]
 
 
 def walk_trade(setup: Setup, candles) -> TradeOutcome:
-    """The path of one setup over later candles (any interval); candles before the shift candle closed are skipped."""
+    """The path of one setup over later candles (any interval, not only the one it was found on); candles before the shift candle closed are skipped."""
     long = setup.side == "long"
     sign = 1.0 if long else -1.0
     risk = abs(setup.entry - setup.stop)
-    start = setup.shift_ts + INTERVAL_MS
+    start = setup.shift_ts + setup.interval_ms
 
     def r_of(price):
         return sign * (price - setup.entry) / risk

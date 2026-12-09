@@ -1,12 +1,12 @@
 """`godspeed-crypto-bot backtest ict`: the ICT setup (ict.py) and its two comparison variants tested against the past.
 
-Public market data only: 15-minute candles and funding history from Hyperliquid's main exchange, through
+Public market data only: 5-minute candles (or 15-minute ones with ``--candles 15m``, the earlier rule kept for comparison) and funding history from Hyperliquid's main exchange, through
 ``MarketData.intraday_candles`` and ``MarketData.funding_history``. It never signs, needs no key and runs in any mode.
 
 The candles come from the candle archive in the state folder (candles.py, the same files the ICT book fills) plus what
 the exchange still has: only the part the archive does not hold is fetched, and what is fetched is added to the archive,
-so the history grows with every run. Hyperliquid keeps only its latest 5,000 candles of each interval (about 52 days of
-15-minute candles), so the test starts where the data starts; the report says so.
+so the history grows with every run. Hyperliquid keeps only its latest 5,000 candles of each interval (about 17 days of
+5-minute candles, 52 days of 15-minute ones), so the test starts where the data starts; the report says so.
 
 For each variant (``ict``, ``ict-no-fvg``, ``ict-no-sweep``), over BTC and ETH, ``ict.find_setups`` finds the setups
 and ``ict.walk_trade`` follows each over the candles. The trades are then taken in time order the way the ICT book
@@ -48,7 +48,8 @@ MIN_TRADES = 30
 DEFAULT_MONEY = 1000.0
 DAY_MS = 86_400_000
 LOOKBACK_DAYS = 3  # candles kept before the first day: the previous day's levels and the swing look-back
-HALF = ict.INTERVAL_MS // 2
+DEFAULT_CANDLES = ict.BOOK_CANDLES
+KEEPS_DAYS = {"5m": 17, "15m": 52}  # about how many days of candles Hyperliquid keeps (its latest 5,000)
 
 VARIANT_WORDS = {
     "ict": "the full setup: the sweep, the structure shift and the fair value gap",
@@ -77,6 +78,11 @@ def _pct(x) -> str:
     return f"{x * 100:.1f}%"
 
 
+def candle_word(candles: str) -> str:
+    """"5m" -> "5-minute"."""
+    return candles.replace("m", "-minute")
+
+
 def _trades_word(n) -> str:
     return f"{n} trade" if n == 1 else f"{n} trades"
 
@@ -84,50 +90,53 @@ def _trades_word(n) -> str:
 # ---- the candles: the archive, extended with what the exchange has
 
 
-def load_candles(market, archive: CandleArchive, inst_by_coin, lo_ms: int, now_ms: int, sleep=time.sleep):
+def load_candles(market, archive: CandleArchive, inst_by_coin, lo_ms: int, now_ms: int, sleep=time.sleep,
+                 candles: str = DEFAULT_CANDLES):
     """{coin: [Bar]} for lo_ms..now_ms from the archive, fetching only what it does not hold (before its first
     candle, after its last, and the holes between) and adding that to it. Only closed candles are kept. Returns (bars, fetched counts)."""
     out, fetched = {}, {}
+    step = ict.CANDLE_MS[candles]
     for coin in COINS:
         inst = inst_by_coin[coin]
-        newest_closed = now_ms - ict.INTERVAL_MS
-        before = archive.read(coin)
+        newest_closed = now_ms - step
+        before = archive.read(coin, interval=candles)
         added = 0
         if before:
             if lo_ms < before[0].t:
-                rows = _patient(market.intraday_candles, inst, "15m", lo_ms, before[0].t - 1, sleep=sleep)
-                added += archive.append(coin, [r for r in rows if r.t + ict.INTERVAL_MS <= now_ms])
-            first = before[-1].t + ict.INTERVAL_MS
+                rows = _patient(market.intraday_candles, inst, candles, lo_ms, before[0].t - 1, sleep=sleep)
+                added += archive.append(coin, [r for r in rows if r.t + step <= now_ms], candles)
+            first = before[-1].t + step
         else:
             first = lo_ms
         if first <= newest_closed:
-            rows = _patient(market.intraday_candles, inst, "15m", first, newest_closed, sleep=sleep)
-            added += archive.append(coin, [r for r in rows if r.t + ict.INTERVAL_MS <= now_ms])
+            rows = _patient(market.intraday_candles, inst, candles, first, newest_closed, sleep=sleep)
+            added += archive.append(coin, [r for r in rows if r.t + step <= now_ms], candles)
         # holes inside the stored history: ask for them (the exchange still holds those inside its window)
-        stored = archive.read(coin, lo_ms, now_ms)
+        stored = archive.read(coin, lo_ms, now_ms, candles)
         for a, b in zip(stored, stored[1:], strict=False):
-            if b.t - a.t > ict.INTERVAL_MS:
-                rows = _patient(market.intraday_candles, inst, "15m", a.t + ict.INTERVAL_MS, b.t - ict.INTERVAL_MS,
+            if b.t - a.t > step:
+                rows = _patient(market.intraday_candles, inst, candles, a.t + step, b.t - step,
                                 sleep=sleep)
-                added += archive.append(coin, [r for r in rows if r.t + ict.INTERVAL_MS <= now_ms])
+                added += archive.append(coin, [r for r in rows if r.t + step <= now_ms], candles)
         fetched[coin] = added
-        out[coin] = archive.read(coin, lo_ms, now_ms)
+        out[coin] = archive.read(coin, lo_ms, now_ms, candles)
     return out, fetched
 
 
 # ---- one variant over the whole period
 
 
-def _funding_paid(trade, side, size, rates, bars_by_t):
+def _funding_paid(trade, side, size, rates, bars_by_t, step):
     """Funding paid by a trade (negative: received): size times the mark times the rate, for every settlement in the
     time the trade was open."""
     sgn = 1.0 if side == "long" else -1.0
-    entry_start = trade["entry_ts"] + HALF
-    end = trade["exit_ts"] if trade["status"] == "session_end" else trade["exit_ts"] + HALF
+    half = step // 2
+    entry_start = trade["entry_ts"] + half
+    end = trade["exit_ts"] if trade["status"] == "session_end" else trade["exit_ts"] + half
     paid = 0.0
     for t, rate in rates:
         if entry_start < t <= end:
-            bar = bars_by_t.get(t - t % ict.INTERVAL_MS)
+            bar = bars_by_t.get(t - t % step)
             mark = bar.open if bar is not None else trade["entry_px"]
             paid += sgn * size * mark * rate
     return paid
@@ -137,21 +146,23 @@ def _slip(coin):
     return MODEL_SLIPPAGE.get(coin, DEFAULT_SLIPPAGE)
 
 
-def _continuous(times, first_t, last_t):
-    """True when every 15-minute candle from ``first_t`` to ``last_t`` is there."""
-    return all(t in times for t in range(first_t, last_t + 1, ict.INTERVAL_MS))
+def _continuous(times, first_t, last_t, step):
+    """True when every candle (``step`` milliseconds long) from ``first_t`` to ``last_t`` is there."""
+    return all(t in times for t in range(first_t, last_t + 1, step))
 
 
-def simulate_variant(variant, bars, rates, instruments, money, first_ms, end_ms, skip_days=()):
+def simulate_variant(variant, bars, rates, instruments, money, first_ms, end_ms, skip_days=(),
+                     candles: str = DEFAULT_CANDLES):
     """Every setup of the variant in [first_ms, end_ms), taken in time order. Returns (setups, trades, refusals,
     data_missing): each trade is a dict (see the JSON report); a setup that never filled, was refused or is still open
     is not a trade. ``refusals`` counts the daily limits' refusals by reason. A trade whose candles from the shift's
     close to its exit have a hole in them is left out and counted in ``data_missing``; so are setups on ``skip_days``
     (days with too few candles) left out."""
+    step = ict.CANDLE_MS[candles]
     found = []
     for coin in COINS:
-        for s in ict.find_setups(coin, bars[coin], end_ms, variant):
-            if first_ms <= s.shift_ts + ict.INTERVAL_MS <= end_ms and ict.ny_date(s.shift_ts) not in skip_days:
+        for s in ict.find_setups(coin, bars[coin], end_ms, variant, interval_ms=step):
+            if first_ms <= s.shift_ts + step <= end_ms and ict.ny_date(s.shift_ts) not in skip_days:
                 found.append(s)
     found.sort(key=lambda s: (s.shift_ts, s.coin, s.side))
     entered, data_missing = [], 0
@@ -159,7 +170,7 @@ def simulate_variant(variant, bars, rates, instruments, money, first_ms, end_ms,
     for s in found:
         out = ict.walk_trade(s, bars[s.coin])
         if out.entry_ts is not None and out.exit_ts is not None and out.status in ("won", "lost", "session_end"):
-            if not _continuous(have[s.coin], s.shift_ts + ict.INTERVAL_MS, out.exit_ts):
+            if not _continuous(have[s.coin], s.shift_ts + step, out.exit_ts, step):
                 data_missing += 1
                 continue
             entered.append((s, out))
@@ -190,7 +201,7 @@ def simulate_variant(variant, bars, rates, instruments, money, first_ms, end_ms,
                  "entry_ts": out.entry_ts, "exit_ts": out.exit_ts, "entry_px": entry_px, "exit_px": exit_px,
                  "size": size, "risk_usdc": size * abs(out.entry_price - s.stop), "r_before_costs": out.r,
                  "fees": fees, "slippage": size * (abs(entry_px - out.entry_price) + abs(exit_px - out.exit_price))}
-        trade["funding"] = _funding_paid(trade, s.side, size, rates[s.coin], bars_by_t[s.coin])
+        trade["funding"] = _funding_paid(trade, s.side, size, rates[s.coin], bars_by_t[s.coin], step)
         gross = sgn * (exit_px - entry_px) * size
         trade["pnl"] = gross - fees - trade["funding"]
         trade["r_after_costs"] = trade["pnl"] / trade["risk_usdc"] if trade["risk_usdc"] else 0.0
@@ -276,12 +287,21 @@ def hold_sentence(p):
 
 def build_report(doc):
     p = doc["period"]
+    word = candle_word(doc["candles"])
     lines = [FIRST_LINE, "",
              "It shows what the ICT setup would have done on Hyperliquid's past prices, and what comes next can be very "
              "different.", "",
              f"# {DISPLAY_NAME} backtest: the ICT setup and two variants, BTC and ETH", "",
-             f"Period: {p['start']} to {p['end']} (New York days), {p['days']} days. {p['why']}", "",
-             hold_sentence(p), ""]
+             f"Candles: {word} candles. "
+             + ("This is the rule the ICT book trades." if doc["candles"] == DEFAULT_CANDLES else
+                f"This is the earlier {word} rule, run only to compare it with the {candle_word(DEFAULT_CANDLES)} one "
+                "over the same days; the book does not trade it."), "",
+             f"Period: {p['start']} to {p['end']} (New York days), {p['days']} days. {p['why']}", ""]
+    if p["short_history"]:
+        lines += [f"The main period is short ({p['main_days']} {'day' if p['main_days'] == 1 else 'days'}) because "
+                  f"Hyperliquid gives only about {KEEPS_DAYS[doc['candles']]} days of {word} candles; the candle archive "
+                  "grows with every run of the ICT book, so later tests reach further back.", ""]
+    lines += [hold_sentence(p), ""]
     for name, v in doc["variants"].items():
         lines += [f"## {name}: {VARIANT_WORDS[name]}", "", "Main period", ""]
         lines += _numbers(name, v["main"])
@@ -297,9 +317,9 @@ def build_report(doc):
         f"- Every fill is the setup's own price moved against the trader by {a['slippage']['BTC'] * 100:g}% on BTC and ETH "
         f"(the bot's own slippage tier), plus the taker fee of {a['taker_fee'] * 100:g}%, on entry and on exit.",
         "- Funding is Hyperliquid's own hourly rate on the position's value, for every hour the trade was open.",
-        "- Inside one 15-minute candle the order of events is unknown, so a candle that reaches both the stop and the "
+        "- Inside one candle the order of events is unknown, so a candle that reaches both the stop and the "
         "target counts as the stop.",
-        "- Prices are Hyperliquid's main exchange's 15-minute candles, read from the bot's candle archive and extended "
+        f"- Prices are Hyperliquid's main exchange's {word} candles, read from the bot's candle archive and extended "
         "with what the exchange still has.",
         "- It tested exactly the rules in ict.py; it did not try other settings to find better-looking ones.",
         "- A trade still open when the data ended is left out.",
@@ -313,26 +333,31 @@ def build_report(doc):
     return "\n".join(lines) + "\n"
 
 
-def _why(first_data_ms, first_day, requested_start, not_tested=()):
+def _why(first_data_ms, first_day, requested_start, not_tested=(), candles=DEFAULT_CANDLES):
     data_day = _ms_to_day(first_data_ms)
-    base = (f"Hyperliquid keeps only the latest 5,000 candles of 15 minutes, about 52 days, and the candle archive "
+    base = (f"Hyperliquid keeps only the latest 5,000 candles of {candle_word(candles).replace('-', ' ')}s, about "
+            f"{KEEPS_DAYS[candles]} days, and the candle archive "
             f"on this machine holds them since {data_day}; the setup also needs a whole day before the one it trades "
             "(the previous day's high and low).")
     if requested_start and requested_start > first_day:
         text = f"It starts on {requested_start}, as asked. " + base
     else:
         text = f"It starts on {first_day}, the first day with a complete day of data before it. " + base
+    step = ict.CANDLE_MS[candles]
     if not_tested:
         text += (f" Not tested: {len(not_tested)} {'day' if len(not_tested) == 1 else 'days'} with fewer than "
-                 f"{ict.MIN_DAY_CANDLES} of {ict.CANDLES_PER_DAY} candles in BTC or ETH ("
+                 f"{ict.min_day_candles(step)} of {ict.candles_per_day(step)} candles in BTC or ETH ("
                  + ", ".join(d.isoformat() for d in not_tested) + "); no setup was looked for on them.")
     return text
 
 
 def run(cfg, start=None, end=None, money=DEFAULT_MONEY, market=None, now_ms=None, out_dir=None, name=None,
-        sleep=time.sleep, archive=None):
+        sleep=time.sleep, archive=None, candles=DEFAULT_CANDLES):
     """Test the ICT setup and write its report. Returns (markdown path, json path, markdown text). ``start`` and ``end``
     are New York days; the default end is the last complete New York day."""
+    if candles not in ict.CANDLE_MS:
+        raise BacktestError(f"The candles can be {' or '.join(ict.CANDLE_MS)}, not {candles!r}.")
+    step = ict.CANDLE_MS[candles]
     if not (isinstance(money, (int, float)) and math.isfinite(money) and money > 0):
         raise BacktestError("The money must be a positive number of USDC.")
     now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
@@ -352,14 +377,14 @@ def run(cfg, start=None, end=None, money=DEFAULT_MONEY, market=None, now_ms=None
     try:
         insts = market.instruments()
         inst_by_coin = {c: insts[(c, "perp")] for c in COINS}
-        bars, fetched = load_candles(market, archive, inst_by_coin, lo_ms, now_ms, sleep=sleep)
+        bars, fetched = load_candles(market, archive, inst_by_coin, lo_ms, now_ms, sleep=sleep, candles=candles)
         if not all(bars[c] for c in COINS):
-            raise BacktestError("Hyperliquid gave no 15-minute candles for BTC or ETH; no report was written.")
+            raise BacktestError(f"Hyperliquid gave no {candle_word(candles)} candles for BTC or ETH; no report was written.")
         # where the saved history really begins (the archive's first candle, not the one the period needs)
-        first_data_ms = max(archive.read(c)[0].t for c in COINS)
+        first_data_ms = max(archive.read(c, interval=candles)[0].t for c in COINS)
         # the first day with a complete day before it, in both coins
         first_day = _ms_to_day(max(bars[c][0].t for c in COINS))
-        while any(ict.previous_day_levels(bars[c], first_day) is None for c in COINS):
+        while any(ict.previous_day_levels(bars[c], first_day, step) is None for c in COINS):
             first_day += timedelta(days=1)
             if first_day > end_day:
                 raise BacktestError("There is not a whole day of candles before the period; no report was written.")
@@ -387,7 +412,7 @@ def run(cfg, start=None, end=None, money=DEFAULT_MONEY, market=None, now_ms=None
             d = ict.ny_date(b.t)
             counts[c][d] = counts[c].get(d, 0) + 1
     all_days = [period_start + timedelta(days=i) for i in range(days)]
-    not_tested = [d for d in all_days if any(counts[c].get(d, 0) < ict.MIN_DAY_CANDLES for c in COINS)]
+    not_tested = [d for d in all_days if any(counts[c].get(d, 0) < ict.min_day_candles(step) for c in COINS)]
     hold_start = max(period_start, end_day - timedelta(days=HOLD_OUT_DAYS - 1))
     main_end = hold_start - timedelta(days=1)
     first_ms, end_ms = _ny_midnight(period_start), _ny_midnight(end_day + timedelta(days=1))
@@ -395,25 +420,26 @@ def run(cfg, start=None, end=None, money=DEFAULT_MONEY, market=None, now_ms=None
     variants = {}
     for variant in ict.VARIANTS:
         setups, trades, refusals, missing = simulate_variant(variant, bars, rates, inst_by_coin, float(money), first_ms,
-                                                             end_ms, set(not_tested))
+                                                             end_ms, set(not_tested), candles)
         main_t = [t for t in trades if t["entry_ts"] < hold_ms]
         hold_t = [t for t in trades if t["entry_ts"] >= hold_ms]
         main_pnl = sum(t["pnl"] for t in main_t)
         variants[variant] = {
-            "main": summarize(sum(1 for s in setups if s.shift_ts + ict.INTERVAL_MS < hold_ms), main_t, float(money)),
-            "hold_out": summarize(sum(1 for s in setups if s.shift_ts + ict.INTERVAL_MS >= hold_ms), hold_t,
+            "main": summarize(sum(1 for s in setups if s.shift_ts + step < hold_ms), main_t, float(money)),
+            "hold_out": summarize(sum(1 for s in setups if s.shift_ts + step >= hold_ms), hold_t,
                                   float(money) + main_pnl),
             "refused_by_limits": sum(refusals.values()), "refusals": dict(refusals), "data_missing": missing,
             "trades": trades,
         }
     doc = {
-        "first_line": FIRST_LINE, "coins": list(COINS), "money": float(money),
+        "first_line": FIRST_LINE, "candles": candles, "coins": list(COINS), "money": float(money),
         "period": {"start": period_start.isoformat(), "end": end_day.isoformat(), "days": days,
                    "main_end": main_end.isoformat(), "main_days": (main_end - period_start).days + 1,
                    "hold_out_start": hold_start.isoformat(), "hold_out_days": (end_day - hold_start).days + 1,
                    "hold_out_never_looked_at": hold_start > RULES_FIXED_ON, "rules_fixed_on": RULES_FIXED_ON.isoformat(),
                    "days_not_tested": [d.isoformat() for d in not_tested],
-                   "why": _why(first_data_ms, first_day, start, not_tested)},
+                   "why": _why(first_data_ms, first_day, start, not_tested, candles),
+                   "short_history": not (start and start > first_day) and (main_end - period_start).days + 1 < HOLD_OUT_DAYS},
         "variants": variants,
         "assumptions": {"taker_fee": PERP_FEE, "slippage": {**MODEL_SLIPPAGE, "other": DEFAULT_SLIPPAGE},
                         "risk_share": 0.01, "max_gross": 3.0,

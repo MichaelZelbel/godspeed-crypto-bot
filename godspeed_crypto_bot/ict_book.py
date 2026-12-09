@@ -3,7 +3,7 @@
 ``godspeed-crypto-bot ict run`` is the whole book. Each run, for BTC and ETH, always on MAINNET candles and books
 whatever network the daily book uses:
 
-1. reads the 15-minute candles that closed since the last run, keeps them in the candle archive (candles.py) and
+1. reads the 5-minute candles that closed since the last run, keeps them in the candle archive (candles.py) and
    asks ``ict.find_setups`` for setups; a setup it has not seen before is written down as ``waiting``;
 2. reads the 1-minute candles each unfinished setup has not walked over yet, and walks every setup over them in
    time order, the way ``ict.walk_trade`` does (a candle that reaches both stop and target is the stop):
@@ -52,7 +52,9 @@ log = logging.getLogger(__name__)
 COINS = ("BTC", "ETH")
 MINUTE_MS = 60_000
 GAP_MS = 5 * MINUTE_MS  # a hole this long in the 1-minute candles is a stretch the exchange no longer has
-LOOKBACK_MS = 4 * 24 * 3_600_000  # 15-minute candles read for the setups: the previous day, today, the swing look-back
+CANDLES = ict.BOOK_CANDLES  # "5m": the book trades 5-minute candles; it is not a setting
+CANDLE_MS = ict.BOOK_INTERVAL_MS
+LOOKBACK_MS = 4 * 24 * 3_600_000  # 5-minute candles read for the setups: the previous day, today, the swing look-back
 FAILURES_BEFORE_ALERT = 15
 PRACTICE_TRIES = 3  # one order and at most two retries in the same minute
 STUCK_ALERT_S = 15 * 60  # a close or a stop that keeps failing: one alert after this long
@@ -77,6 +79,13 @@ STATUS_WORDS = {
     "refused": "dropped: a daily limit said no", "cancelled_halt": "dropped: the test was halted",
     "not_entered": "dropped: the practice exchange did not fill the entry",
 }
+
+
+def _from_other_candles(t) -> bool:
+    """True for a waiting setup found on another candle length than the book's (the 15-minute rule of the first
+    0.3.0 builds): the records hold no candle length, but the entry window runs from the shift candle's close, so
+    its length shows in ``entry_until_ts - shift_ts``. Such a setup is never entered; it expires by its own window."""
+    return t["entry_until_ts"] - t["shift_ts"] != CANDLE_MS + ict.ENTRY_WINDOW_MS
 
 
 @dataclass
@@ -129,9 +138,9 @@ class Fetched:
     """What one run read from the exchange BEFORE it took the trading lock: so a slow exchange never holds the
     lock the daily book's guard needs."""
 
-    setups: list  # every setup the 15-minute candles show (the book decides which are new)
+    setups: list  # every setup the 5-minute candles show (the book decides which are new)
     m1: dict  # coin -> closed 1-minute candles from where the coin's unfinished setups were last walked
-    gaps: dict  # coin -> 15-minute candles over a stretch the exchange no longer has 1-minute candles for
+    gaps: dict  # coin -> 5-minute candles over a stretch the exchange no longer has 1-minute candles for
     books: dict  # coin -> (bids, asks)
 
 
@@ -308,17 +317,17 @@ class IctBook:
         known = {(t["coin"], t["side"], t["variant"], t["shift_ts"]) for t in self.trades()}
         for coin in COINS:
             inst = self.instrument(coin)
-            last = self.archive.last_open(coin)
-            first = last + ict.INTERVAL_MS if last is not None else now_ms - LOOKBACK_MS
-            fetched = self.market.intraday_candles(inst, "15m", first, now_ms)
-            self.archive.append(coin, [c for c in fetched if c.t + ict.INTERVAL_MS <= now_ms])
-            bars = self.archive.read(coin, now_ms - LOOKBACK_MS, now_ms)
-            found = ict.find_setups(coin, bars, now_ms)
+            last = self.archive.last_open(coin, CANDLES)
+            first = last + CANDLE_MS if last is not None else now_ms - LOOKBACK_MS
+            fetched = self.market.intraday_candles(inst, CANDLES, first, now_ms)
+            self.archive.append(coin, [c for c in fetched if c.t + CANDLE_MS <= now_ms], CANDLES)
+            bars = self.archive.read(coin, now_ms - LOOKBACK_MS, now_ms, CANDLES)
+            found = ict.find_setups(coin, bars, now_ms, interval_ms=CANDLE_MS)
             setups += found
             walked = [t["walked_to"] for t in self.trades("status IN ('waiting','open') AND coin=?", (coin,))]
-            walked += [s.shift_ts + ict.INTERVAL_MS for s in found
+            walked += [s.shift_ts + CANDLE_MS for s in found
                        if (s.coin, s.side, s.variant, s.shift_ts) not in known
-                       and s.shift_ts + ict.INTERVAL_MS >= start_ts]
+                       and s.shift_ts + CANDLE_MS >= start_ts]
             if not walked:
                 continue
             need = min(walked)
@@ -327,10 +336,10 @@ class IctBook:
             reached = minutes[0].t if minutes else (now_ms // MINUTE_MS) * MINUTE_MS
             if reached - need > GAP_MS:
                 # the exchange keeps only its latest 5,000 candles: the stretch before them is walked over the
-                # 15-minute candles, the worst case first (see _step)
-                lo = -(-need // ict.INTERVAL_MS) * ict.INTERVAL_MS
-                gaps[coin] = [b for b in self.archive.read(coin, lo, reached) if b.t + ict.INTERVAL_MS <= reached]
-                log.warning("ICT test: no 1-minute candles from %s to %s; walked over 15-minute candles", need, reached)
+                # 5-minute candles, the worst case first (see _step)
+                lo = -(-need // CANDLE_MS) * CANDLE_MS
+                gaps[coin] = [b for b in self.archive.read(coin, lo, reached, CANDLES) if b.t + CANDLE_MS <= reached]
+                log.warning("ICT test: no 1-minute candles from %s to %s; walked over 5-minute candles", need, reached)
         return Fetched(setups, m1, gaps, books)
 
     def _run(self, now_ms, data):
@@ -339,7 +348,7 @@ class IctBook:
         start = self.start(now_ms)
         if self.live:
             self._practice_housekeeping(now_ms)
-        new = sum(self._add_setup(s) for s in data.setups if s.shift_ts + ict.INTERVAL_MS >= start["ts_ms"])
+        new = sum(self._add_setup(s) for s in data.setups if s.shift_ts + CANDLE_MS >= start["ts_ms"])
         out = {"status": "ok", "new_setups": new}
         out["steps"], halted = self._walk(data)
         if self.live:
@@ -356,7 +365,7 @@ class IctBook:
             "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (*self.key, s.coin, s.side, s.variant, s.sweep_ts, s.shift_ts, s.level, s.entry, s.stop, s.target,
              s.entry_until_ts, s.session_end_ts, s.fvg[0] if s.fvg else None, s.fvg[1] if s.fvg else None,
-             ict.ny_date(s.shift_ts).isoformat(), "waiting", s.shift_ts + ict.INTERVAL_MS, time.time(), time.time()))
+             ict.ny_date(s.shift_ts).isoformat(), "waiting", s.shift_ts + CANDLE_MS, time.time(), time.time()))
         return cur.rowcount
 
     # ---- walking the setups over candles, both coins in one time order
@@ -369,7 +378,7 @@ class IctBook:
         marks = self.get("marks", {}) or {}
         items = []
         for i, coin in enumerate(COINS):
-            items += [(c.t, i, coin, c, ict.INTERVAL_MS) for c in data.gaps.get(coin, [])]
+            items += [(c.t, i, coin, c, CANDLE_MS) for c in data.gaps.get(coin, [])]
             items += [(c.t, i, coin, c, MINUTE_MS) for c in data.m1.get(coin, [])]
         items.sort(key=lambda x: (x[0], x[1]))
         stuck = set()  # a trade whose order could not be sent waits where it is: later candles never jump ahead
@@ -393,7 +402,7 @@ class IctBook:
         return steps, False
 
     def _step(self, t, c, width=MINUTE_MS):
-        """Walk trade ``t`` over one candle (1 or 15 minutes). False when an order could not be sent (the candle is
+        """Walk trade ``t`` over one candle (1 or 5 minutes). False when an order could not be sent (the candle is
         tried again next minute); True when the candle is done. A candle that reaches both the stop and the target
         is the stop, and a candle that opens through the stop exits at its open (as ict.walk_trade does)."""
         sgn = 1.0 if t["side"] == "long" else -1.0
@@ -410,6 +419,8 @@ class IctBook:
             if sgn * (c.open - t["target"]) >= 0:
                 self.update(t["id"], status="cancelled_target_first", exit_ts=c.t,
                             reason="the target was reached first")
+                return True
+            if _from_other_candles(t):  # a setup the 15-minute rule left behind: it runs out its window, no order
                 return True
             reaches_entry = (c.low <= t["entry"]) if sgn > 0 else (c.high >= t["entry"])
             if reaches_entry:

@@ -104,3 +104,26 @@ def test_only_the_two_intervals_are_known():
 
     with pytest.raises(ValueError):
         md(Rows(0, 0)).intraday_candles(Inst, "1h", 0, 1)
+
+
+def test_the_archive_keeps_one_file_per_coin_and_interval_and_takes_5_minutes(tmp_path):
+    a = CandleArchive(tmp_path)
+    five = 300_000
+    a.append("BTC", [IntradayCandle(t, t + five - 1, 1, 2, 0.5, 1.5, 1.0, 1) for t in (0, five)], "5m")
+    assert [b.t for b in a.read("BTC", interval="5m")] == [0, five]
+    assert a.read("BTC", interval="15m") == [] and a.read("BTC", interval="1m") == []
+    assert a.last_open("BTC", "5m") == five and a.path("BTC", "5m").name == "BTC-5m.csv"
+    assert a.path("BTC").name == "BTC-5m.csv"  # the default is the length the ICT book trades
+    import pytest
+
+    with pytest.raises(ValueError):
+        a.path("BTC", "2m")
+
+
+def test_the_exchange_is_asked_for_5_minute_candles_by_name():
+    five = 300_000
+    info = Rows(0, 10 * five)
+    info.times = list(range(0, 10 * five + 1, five))
+    out = md(info).intraday_candles(Inst, "5m", 0, 10 * five)
+    assert [x.t for x in out] == info.times
+    assert info.calls[0][1] == "5m"

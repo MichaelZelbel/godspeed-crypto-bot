@@ -129,7 +129,7 @@ A second, separate test that runs beside the daily strategy and never touches it
 Bitcoin and Ether, in the London and New York mornings: the market takes the previous day's high or low (the "sweep"),
 turns and closes beyond a recent swing point (the "shift"), and leaves a gap between three candles. The test enters in
 the middle of that gap, puts the stop just past the extreme of the move and the target twice as far away as the stop,
-and closes whatever is still open at 16:00 New York time. Every minute it reads the 15-minute and 1-minute candles
+and closes whatever is still open at 16:00 New York time. Every minute it reads the 5-minute and 1-minute candles
 and the order book from Hyperliquid's real market (always the real one, whatever network your daily book uses).
 
 It is a test with practice money. On paper (the default) each fill is simulated against the real order book, with
@@ -142,8 +142,14 @@ below its starting money, and tells you once if it fails 15 times in a row. Noth
 `halt` stops it with everything else, and `flatten --yes` closes its open trades too.
 
 After a 25% halt it stays off until you run `ict enable` again, which gives it a new, written-down starting point
-(the money it has then). Hyperliquid keeps only its latest 5,000 candles of each kind (about 3.5 days of 1-minute
-ones), so after a longer stop it walks the missed stretch over 15-minute candles, assuming the worst (the stop first).
+(the money it has then). Hyperliquid keeps only its latest 5,000 candles of each kind (about 17 days of 5-minute
+candles, 3.5 days of 1-minute ones), so after a longer stop it walks the missed stretch over 5-minute candles,
+assuming the worst (the stop first).
+
+The past test is `backtest ict`: it runs the same rules over Hyperliquid's history on 5-minute candles (the rule the
+test trades; Hyperliquid gives only about 17 days of them, so the main period is short and the archive grows with every
+run of the test) and keeps the last 14 days apart. `--candles 15m` runs the earlier 15-minute rule over its longer
+history, for comparison only.
 
 It is off until you switch it on (the installer installs its timer but never starts it, and an update leaves it as it
 was). As root:
@@ -193,7 +199,7 @@ Where the results show: `status` has an `ict` block; the page has a section "ICT
 closed ones, wins and losses, the average result per trade in R, the net result, and the daily strategy's result over
 the same days); the weekly report has the same numbers for the week and since the start, and from 30 closed trades it
 asks the plain question whether the average result after costs is above zero. The records are in the same database
-(tables `ict_trades`, `ict_state`, `ict_equity`), apart from the daily book's, and the 15-minute candles it read are
+(tables `ict_trades`, `ict_state`, `ict_equity`), apart from the daily book's, and the 5-minute candles it read are
 kept in `candles/` in the state folder.
 
 ## What the guard and the limits do
@@ -222,6 +228,7 @@ On the server everything goes through `/usr/local/sbin/godspeed-crypto-bot`:
     godspeed-crypto-bot backtest mix|trend|carry|file:<name> [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--json]
     godspeed-crypto-bot keygen --network mainnet|testnet [--replace] | go-live | account-mode
     godspeed-crypto-bot halt [--reason R] | resume | flatten --yes [--reason R]
+    godspeed-crypto-bot backtest ict [--candles 5m|15m] [--money USDC] [--start ...] [--end ...] [--json]
     godspeed-crypto-bot ict enable [--capital USDC] | ict disable | ict run
     godspeed-crypto-bot run-daily [--allow-late] | guard | check-deadline | terms-check | terms-accept
     godspeed-crypto-bot export [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--out FILE]

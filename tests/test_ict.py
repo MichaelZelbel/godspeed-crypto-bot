@@ -8,22 +8,37 @@ from datetime import date, datetime, time, timedelta, timezone
 
 import pytest
 
+from godspeed_crypto_bot import ict as _ict
 from godspeed_crypto_bot.ict import (
-    INTERVAL_MS,
+    CANDLE_MS,
     NY,
     STATUSES,
     Bar,
     DayLimits,
     DayTrade,
     Setup,
-    find_setups,
-    find_setups_with_rejections,
     in_session,
-    previous_day_levels,
     session_end_ts,
     size_for_risk,
     walk_trade,
 )
+
+# These cases are the 15-minute rule (kept for `backtest ict --candles 15m`); the same rule on 5-minute candles is
+# tested in test_ict_five_minute.py. The wrappers only name the candle length.
+INTERVAL_MS = CANDLE_MS["15m"]
+
+
+def find_setups(coin, candles, now_ts, variant="ict"):
+    return _ict.find_setups(coin, candles, now_ts, variant, interval_ms=INTERVAL_MS)
+
+
+def find_setups_with_rejections(coin, candles, now_ts, variant="ict"):
+    return _ict.find_setups_with_rejections(coin, candles, now_ts, variant, interval_ms=INTERVAL_MS)
+
+
+def previous_day_levels(candles, ny_day):
+    return _ict.previous_day_levels(candles, ny_day, INTERVAL_MS)
+
 
 PREV_BASE = (1005, 1006, 1004, 1005)  # open, high, low, close; one candle of the day is (1005, 1010, 1000, 1005)
 TODAY_BASE = (1005, 1006, 1004, 1005)
@@ -43,6 +58,14 @@ def ny_ms(day, hour=0, minute=0):
     return int(datetime.combine(day, time(hour, minute), tzinfo=NY).timestamp() * 1000)
 
 
+def five_minute(scenario):
+    """A scenario written on 15-minute candle numbers (the textbook long: swing 12, sweep 16, shift 18 closing at
+    04:45) as 5-minute candle numbers with the same clock times. The sweep-to-shift pattern keeps its three
+    consecutive candles (numbers 18 and below move up by 38, so the shift candle is 56, 04:40 to 04:45); later
+    candles keep their opening time (number i of 15 minutes is number 3 i of 5)."""
+    return {(i + 38 if i <= 18 else 3 * i): c for i, c in scenario.items()}
+
+
 def mirror(candle):
     o, h, lo, c = candle
     return (2010 - o, 2010 - lo, 2010 - h, 2010 - c)
@@ -56,18 +79,20 @@ def shifted(overrides, by):
     return {i + by: c for i, c in overrides.items()}
 
 
-def build(day, overrides, n=44, prev_count=None):
-    """The previous New York day (its real number of 15-minute candles, or prev_count) then n candles of `day`."""
+def build(day, overrides, n=44, prev_count=None, step=None):
+    """The previous New York day (its real number of candles of ``step`` milliseconds, 15 minutes unless given, or
+    prev_count) then n candles of `day`."""
+    step = step or INTERVAL_MS
     start = ny_ms(day - timedelta(days=1))
     end = ny_ms(day)
-    count = (end - start) // INTERVAL_MS
+    count = (end - start) // step
     if prev_count is not None:
         count = prev_count
-    bars = [Bar(start + i * INTERVAL_MS, *(PREV_BASE if i != count // 2 else (1005, 1010, 1000, 1005)))
+    bars = [Bar(start + i * step, *(PREV_BASE if i != count // 2 else (1005, 1010, 1000, 1005)))
             for i in range(count)]
     for i in range(n):
         o, h, lo, c = overrides.get(i, TODAY_BASE)
-        bars.append(Bar(end + i * INTERVAL_MS, o, h, lo, c))
+        bars.append(Bar(end + i * step, o, h, lo, c))
     return bars, end
 
 
