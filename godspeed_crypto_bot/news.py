@@ -17,7 +17,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
-USER_AGENT = "GodspeedCryptoBot/0.4 (+https://github.com/MichaelZelbel/godspeed-crypto-bot)"
+from .names import NAME, REPOSITORY_URL
+
+USER_AGENT = f"{NAME}/0.4 (+{REPOSITORY_URL})"
 MAX_RESPONSE_BYTES = 2_000_000
 MAX_TEXT_CHARS = 12_000
 
