@@ -13,6 +13,7 @@ CODE=@CODE@
 STATE=@STATE@
 PY="$CODE/.venv/bin/python"
 prev=""
+ai_news=""
 for a in "$@"; do
   case "$a" in
     keygen|relay|uninstall|go-live|configure|eligibility|strategy|chat-door)
@@ -22,8 +23,23 @@ for a in "$@"; do
     ict:enable|ict:disable)
       exec env PYTHONPATH="$CODE" "$PY" -m godspeed_crypto_bot.cli "$@" ;;
   esac
+  case "$prev:$a" in
+    ai-news:collect-score) ai_news="collect-score" ;;
+    ai-news:run) ai_news="run" ;;
+  esac
   prev="$a"
 done
+if [ "$ai_news" = "collect-score" ]; then
+  exec env PYTHONPATH="$CODE" "$PY" -m godspeed_crypto_bot.cli "$@"
+fi
+if [ "$ai_news" = "run" ]; then
+  exec systemd-run --quiet --wait --pipe --collect --service-type=exec \
+    -p User=@NAME@ -p Group=@NAME@ \
+    -p WorkingDirectory="$STATE" -p Environment=PYTHONPATH="$CODE" \
+    -p NoNewPrivileges=true -p PrivateTmp=true -p ProtectHome=true -p ProtectSystem=strict \
+    -p ReadWritePaths="$STATE" -p ReadWritePaths="-@PAGE@" -p UMask=0077 \
+    "$PY" -m godspeed_crypto_bot.cli "$@"
+fi
 exec systemd-run --quiet --wait --pipe --collect --service-type=exec \
   -p User=@NAME@ -p Group=@NAME@ \
   -p "ImportCredential=@NAME@.*" \

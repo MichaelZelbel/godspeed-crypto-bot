@@ -666,6 +666,8 @@ def status(cfg, store):
             r.pop(k, None)
     latest = store.last_runs(limit=1)
     summary = json.loads(latest[0]["summary"]) if latest and latest[0]["summary"] else None
+    from . import news_book
+
     return {
         "mode": cfg.mode, "network": cfg.network, "strategy": cfg.strategy,
         "strategy_in_words": strategy_file.words(cfg), "halted": halted(cfg),
@@ -683,6 +685,7 @@ def status(cfg, store):
                                            (cfg.mode, cfg.network)).fetchone()[0],
         "guard_actions": store.db.execute("SELECT COUNT(*) FROM guard_actions WHERE mode=? AND network=?",
                                           (cfg.mode, cfg.network)).fetchone()[0],
+        "ai_news": news_book.snapshot(store),
         "ict": _ict_status(cfg, store),
     }
 

@@ -1,0 +1,11 @@
+[Unit]
+Description=@DISPLAY@: collect and score news four times a day (timer)
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:10:00 UTC
+Persistent=true
+Unit=@NAME@-ai-news-score.service
+
+[Install]
+WantedBy=timers.target
+

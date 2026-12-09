@@ -1,0 +1,27 @@
+[Unit]
+Description=@DISPLAY@: collect and score the fixed news feeds
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+Group=@NAME@
+WorkingDirectory=@STATE@
+Environment=PYTHONPATH=@CODE@
+Environment=PYTHONUNBUFFERED=1
+Environment=GODSPEED_CRYPTO_BOT_UNIT=%N
+ExecStart=@CODE@/.venv/bin/python -m godspeed_crypto_bot.cli ai-news collect-score
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=read-only
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ReadWritePaths=@STATE@
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=768M
+CPUQuota=50%
+UMask=0007
+TimeoutStartSec=7200
+

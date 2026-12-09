@@ -1,0 +1,12 @@
+[Unit]
+Description=@DISPLAY@: update the isolated AI news paper books daily (timer)
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 UTC
+AccuracySec=1s
+Persistent=true
+Unit=@NAME@-ai-news-paper.service
+
+[Install]
+WantedBy=timers.target
+

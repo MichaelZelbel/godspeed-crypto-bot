@@ -133,7 +133,7 @@ check "the data it left out is in the install log" grep -q '"ready": true' "$ETC
 check "the installer left no download folder behind" bash -c "! ls -d ${TMPDIR:-/tmp}/$NAME-* >/dev/null 2>&1"
 check "program, user and command are there" test -x "$CODE/.venv/bin/python" -a -x "/usr/local/sbin/$NAME"
 id "$NAME" >/dev/null 2>&1 && pass "system user exists" || fail "system user missing"
-for k in daily guard deadline report terms relay; do
+for k in daily guard deadline report terms relay ai-news-score ai-news-paper; do
   check "timer $k is enabled and active" systemctl is-active --quiet "$NAME-$k.timer"
 done
 check "the ICT test's two units are installed" test -f "/etc/systemd/system/$NAME-ict.service" -a -f "/etc/systemd/system/$NAME-ict.timer"
@@ -154,6 +154,14 @@ check "nothing live was confirmed" bash -c "! ls $ETC/LIVE-CONFIRMED* >/dev/null
 systemd-analyze verify /etc/systemd/system/$NAME-*.service >/dev/null 2>&1 && pass "units verify" || fail "units do not verify"
 grep -q "ImportCredential=$NAME" /etc/systemd/system/$NAME-daily.service && grep -q "ReadWritePaths=$STATE" /etc/systemd/system/$NAME-daily.service \
   && grep -q "^User=$NAME" /etc/systemd/system/$NAME-daily.service && pass "hardening kept: own user, ReadWritePaths, ImportCredential" || fail "hardening lost"
+grep -q "^ProtectHome=read-only" /etc/systemd/system/$NAME-ai-news-score.service \
+  && ! grep -q "ImportCredential" /etc/systemd/system/$NAME-ai-news-score.service \
+  && ! grep -q "^User=$NAME" /etc/systemd/system/$NAME-ai-news-score.service \
+  && pass "news scoring is root-only and receives no exchange credential" || fail "news scoring privilege boundary"
+grep -q "^User=$NAME" /etc/systemd/system/$NAME-ai-news-paper.service \
+  && grep -q "^ProtectHome=true" /etc/systemd/system/$NAME-ai-news-paper.service \
+  && ! grep -q "ImportCredential" /etc/systemd/system/$NAME-ai-news-paper.service \
+  && pass "news paper run is unprivileged and receives no root or exchange secret" || fail "news paper privilege boundary"
 systemctl cat "$NAME-relay.service" | grep -q "ExecStart=.*cli relay" && pass "relay unit runs the relay" || fail "relay unit"
 
 echo "== running it again is the update"
@@ -175,7 +183,7 @@ check "key kept" test "$(sha256sum /etc/credstore.encrypted/$NAME.agent-key.main
 check "the update left no download folder behind either" bash -c "! ls -d ${TMPDIR:-/tmp}/$NAME-* >/dev/null 2>&1"
 check "page kept" test "$(cat "$PAGE/extra.html")" = "my page"
 check "state still belongs to the bot's user" test "$(stat -c %U "$STATE/keepme")" = "$NAME"
-for k in daily guard relay; do check "timer $k is active after the update" systemctl is-active --quiet "$NAME-$k.timer"; done
+for k in daily guard relay ai-news-score ai-news-paper; do check "timer $k is active after the update" systemctl is-active --quiet "$NAME-$k.timer"; done
 check "the ICT timer, off before, is still off after the update" bash -c "! systemctl is-active --quiet $NAME-ict.timer"
 rm -f "$STATE/HALT"
 # An ICT timer that the person switched on stays on through an update, and is not switched on by it otherwise.

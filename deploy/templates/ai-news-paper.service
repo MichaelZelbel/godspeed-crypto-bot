@@ -1,0 +1,29 @@
+[Unit]
+Description=@DISPLAY@: update the isolated AI news paper books
+After=network-online.target @NAME@-daily.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=@NAME@
+Group=@NAME@
+WorkingDirectory=@STATE@
+Environment=PYTHONPATH=@CODE@
+Environment=PYTHONUNBUFFERED=1
+Environment=GODSPEED_CRYPTO_BOT_UNIT=%N
+ExecStart=@CODE@/.venv/bin/python -m godspeed_crypto_bot.cli ai-news run
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ReadWritePaths=@STATE@
+ReadWritePaths=-@PAGE@
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=768M
+CPUQuota=50%
+UMask=0077
+TimeoutStartSec=900
+

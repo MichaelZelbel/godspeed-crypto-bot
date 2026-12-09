@@ -274,4 +274,76 @@ def run_day(store, day: date, decision_ts: float, prices, trend_targets, carry_t
                 "scores": score_ids, "books": results}
 
 
-__all__ = ["BOOKS", "qualifying_scores", "risk_gated_targets", "run_day"]
+def _performance(rows, starting_capital):
+    values = [(row["day"], float(row["equity"]), float(row["drawdown"])) for row in rows]
+    if not values:
+        return {"days": 0, "first_day": None, "last_day": None, "return": None, "max_drawdown": None,
+                "first_half_return": None, "second_half_return": None}
+    midpoint = max(1, (len(values) + 1) // 2)
+    first_end = values[midpoint - 1][1]
+    final = values[-1][1]
+
+    return {"days": len(values), "first_day": values[0][0], "last_day": values[-1][0],
+            "return": final / starting_capital - 1 if starting_capital else None,
+            "max_drawdown": max(value[2] for value in values),
+            "first_half_return": first_end / starting_capital - 1 if starting_capital else None,
+            "second_half_return": final / first_end - 1 if first_end else None}
+
+
+def snapshot(store, latest=20):
+    """The complete experiment summary and a bounded audit tail, from a Store or read-only connection."""
+    db = getattr(store, "db", store)
+    books = {}
+    for book in BOOKS:
+        state = db.execute("SELECT starting_capital FROM news_book_state WHERE book=?", (book,)).fetchone()
+        starting_capital = float(state[0]) if state else 0.0
+        rows = db.execute(
+            "SELECT day, equity, drawdown FROM news_book_equity WHERE book=? ORDER BY day", (book,)
+        ).fetchall()
+        books[book] = _performance(rows, starting_capital)
+    reference = books["mix_reference"]
+    for book in ("news", "risk_gate"):
+        current = books[book]
+        for field in ("return", "first_half_return", "second_half_return"):
+            current[f"excess_{field}"] = (current[field] - reference[field]
+                                                  if current[field] is not None and reference[field] is not None else None)
+    decisions = db.execute(
+        "SELECT COUNT(*) FROM news_book_decisions WHERE book IN ('news','risk_gate')").fetchone()[0]
+    first, last = db.execute("SELECT MIN(day), MAX(day) FROM news_book_runs WHERE status='complete'").fetchone()
+    calendar_days = (date.fromisoformat(last) - date.fromisoformat(first)).days + 1 if first and last else 0
+    ready = decisions >= 100 and calendar_days >= 90
+    verdicts = {}
+    for book in ("news", "risk_gate"):
+        perf = books[book]
+        passed = all((perf.get(field) or 0) > 0 for field in
+                     ("excess_return", "excess_first_half_return", "excess_second_half_return"))
+        verdicts[book] = "pass" if ready and passed else "stop" if ready else "collecting"
+    limit = max(1, int(latest))
+    events = [dict(row) for row in db.execute(
+        "SELECT e.id, e.source, e.source_id, e.url, e.title, e.published_at, e.fetched_at, e.content_hash, "
+        "s.scored_at, s.status AS score_status, s.detail AS score_detail, s.asset, s.event_type, s.direction, "
+        "s.novelty, s.certainty, s.horizon, "
+        "s.confidence, s.source_quality, s.prompt_version, s.prompt_hash, s.helper_hash, s.raw_hash, s.model_route "
+        "FROM news_events e LEFT JOIN news_scores s ON s.event_id=e.id ORDER BY e.fetched_at DESC, e.id DESC LIMIT ?",
+        (limit,)).fetchall()]
+    fetches = [dict(row) for row in db.execute(
+        "SELECT source, fetched_at, ok, status, detail FROM news_fetches ORDER BY id DESC LIMIT ?",
+        (limit,)).fetchall()]
+    source_status = [dict(row) for row in db.execute(
+        "SELECT f.source, f.fetched_at, f.ok, f.status, f.detail FROM news_fetches f "
+        "JOIN (SELECT source, MAX(id) AS id FROM news_fetches GROUP BY source) latest ON latest.id=f.id "
+        "ORDER BY f.source").fetchall()]
+    runs = [dict(row) for row in db.execute(
+        "SELECT id, day, decision_ts, previous_cutoff, prices, trend_targets, carry_targets, funding_rates, "
+        "positive_assets, adverse_assets, score_ids, status, created_at, finished_at, error "
+        "FROM news_book_runs ORDER BY day DESC LIMIT ?", (limit,)).fetchall()]
+    paper_decisions = [dict(row) for row in db.execute(
+        "SELECT d.day, d.book, d.targets, d.before_positions, d.after_positions, d.trades, d.funding, d.fees, "
+        "d.slippage, d.equity, d.reasons FROM news_book_decisions d "
+        "ORDER BY d.day DESC, d.book LIMIT ?", (limit,)).fetchall()]
+    return {"decisions": decisions, "calendar_days": calendar_days, "ready": ready, "needed": {"decisions": 100,
+            "calendar_days": 90}, "verdicts": verdicts, "books": books, "source_status": source_status,
+            "events": events, "fetches": fetches, "runs": runs, "paper_decisions": paper_decisions}
+
+
+__all__ = ["BOOKS", "qualifying_scores", "risk_gated_targets", "run_day", "snapshot"]

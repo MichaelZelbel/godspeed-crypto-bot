@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from . import config, records, strategy_file
+from . import config, news_book, records, strategy_file
 from .names import DISPLAY_NAME
 from .names import PAGE_DIR as PAGE_DIR_NAME
 
@@ -755,6 +755,85 @@ def safety_section(tr):
     return "".join(out)
 
 
+def ai_news_load(cfg):
+    """Read the isolated AI-news audit trail without touching a network, key, or writable record."""
+    if cfg is None:
+        return None
+    db = _connect(cfg.db_path)
+    if db is None:
+        return None
+    try:
+        return news_book.snapshot(db)
+    except sqlite3.Error:
+        return None
+    finally:
+        db.close()
+
+
+def ai_news_section(doc):
+    if doc is None:
+        return ""
+    progress = (f"{doc['decisions']} of {doc['needed']['decisions']} paper decisions and "
+                f"{doc['calendar_days']} of {doc['needed']['calendar_days']} calendar days")
+    out = ['<h2 style="margin-top:44px">AI news test</h2>',
+           '<p class="small"><span class="badge">play money only</span> News is stored as it first arrived, scored '
+           'once by Godspeed, then turned into paper decisions by fixed rules. The AI never creates an order or '
+           'chooses an amount.</p>', f'<p><b>Progress:</b> {_esc(progress)}.</p>']
+    for book, title in (("news", "News selection"), ("risk_gate", "News risk gate")):
+        perf = doc["books"][book]
+        verdict = doc["verdicts"][book]
+        verdict_words = {"collecting": "Still collecting evidence", "pass": "Pass", "stop": "Stop the test"}[verdict]
+        drawdown = -perf["max_drawdown"] if perf["max_drawdown"] is not None else None
+        out.append('<div class="card"><div class="grid">'
+                   f'<div><b>{_esc(title)}</b>{_esc(verdict_words)}</div>'
+                   f'<div><b>Return after costs</b>{_esc(pct(perf["return"]))}</div>'
+                   f'<div><b>Excess over unchanged mix</b>{_esc(pct(perf.get("excess_return")))}</div>'
+                   f'<div><b>Maximum drawdown</b>{_esc(pct(drawdown))}</div>'
+                   f'<div><b>First half excess</b>{_esc(pct(perf.get("excess_first_half_return")))}</div>'
+                   f'<div><b>Second half excess</b>{_esc(pct(perf.get("excess_second_half_return")))}</div>'
+                   '</div></div>')
+    if not doc["ready"]:
+        out.append('<p class="small muted">No pass or stop verdict is made before both evidence gates are met. '
+                   'After that, zero or negative excess return, or a half that is not positive, stops the test.</p>')
+    if doc["source_status"]:
+        rows = "".join(
+            f'<tr><td>{_esc(r["source"])}</td><td>{_esc("fetched" if r["ok"] else "failed")}</td>'
+            f'<td>{_esc(when(r["fetched_at"]))}</td><td>{_esc(r["detail"] or "")}</td></tr>'
+            for r in doc["source_status"])
+        out.append('<h3>News sources</h3><div class="card"><table><thead><tr><th>Source</th><th>Last result</th>'
+                   f'<th>Fetched</th><th>Detail</th></tr></thead><tbody>{rows}</tbody></table></div>')
+    if doc["events"]:
+        out.append('<h3>Latest stored events and frozen scores</h3>')
+        for event in doc["events"]:
+            score = (f'{event["asset"] or "no asset"}, {event["event_type"] or "no event type"}, '
+                     f'{event["direction"] or "no direction"}, {event["horizon"] or "no horizon"}, '
+                     f'novelty {event["novelty"]}, certainty {event["certainty"]}, '
+                     f'confidence {event["confidence"]}, source quality {event["source_quality"]}'
+                     if event["score_status"] == "valid"
+                     else f'{event["score_status"] or "not scored"}: {event["score_detail"] or ""}')
+            fingerprints = (f'content {event["content_hash"]}; prompt {event["prompt_hash"] or "none"}; '
+                            f'helper {event["helper_hash"] or "none"}; answer {event["raw_hash"] or "none"}; '
+                            f'route {event["model_route"] or "none"}')
+            out.append(f'<div class="card"><p><b>{_esc(event["source"])}:</b> {_esc(event["title"])}</p>'
+                       f'<p class="small">Source id {_esc(event["source_id"])}; URL {_esc(event["url"])}.</p>'
+                       f'<p class="small">Published {_esc(when(event["published_at"]))}; first fetched '
+                       f'{_esc(when(event["fetched_at"]))}; scored {_esc(when(event["scored_at"]))}. '
+                       f'Score: {_esc(score)}.</p><p class="small muted">{_esc(fingerprints)}</p></div>')
+    if doc["paper_decisions"]:
+        out.append('<h3>Latest paper decisions and trades</h3>')
+        for decision in doc["paper_decisions"]:
+            trades_doc = _json(decision["trades"], []) or []
+            trade_words = "; ".join(
+                f'{t["asset"]} {t["market"]} {t["from"]:.6g} to {t["to"]:.6g} at {price(t["price"])}'
+                for t in trades_doc) or "no trade"
+            out.append(f'<div class="card"><p><b>{_esc(decision["day"])} {_esc(decision["book"])}</b>: '
+                       f'{_esc(trade_words)}.</p><p class="small">Funding {_esc(usd(decision["funding"], sign=True))}; '
+                       f'fees {_esc(usd(decision["fees"]))}; slippage {_esc(usd(decision["slippage"]))}; '
+                       f'equity {_esc(usd(decision["equity"]))}.</p><p class="small muted">Reasons '
+                       f'{_esc(decision["reasons"])}. Targets {_esc(decision["targets"])}.</p></div>')
+    return "".join(out)
+
+
 EXPLAIN = (
     '<details class="card"><summary>What the words mean</summary>'
     '<p class="small"><b>Perpetual contract:</b> a bet on a coin\'s price without owning the coin. A bet on rising '
@@ -945,7 +1024,7 @@ def explain(strategy, cfg=None):
     return EXPLAIN.replace("{strategy_paragraph}", STRATEGY_PARAGRAPHS[strategy])
 
 
-def render(main, practice=None, now=None, ict_view=None, ict_cfg=None):
+def render(main, practice=None, now=None, ict_view=None, ict_cfg=None, ai_news=None):
     now = now or datetime.now(timezone.utc)
     body = ['<main>', f'<h1>{_esc(DISPLAY_NAME)}</h1>',
             f'<p class="muted">How {_esc(DISPLAY_NAME)} is doing, refreshed after every daily run '
@@ -972,6 +1051,8 @@ def render(main, practice=None, now=None, ict_view=None, ict_cfg=None):
                         f'{_esc(usd(total_fee))}.</p>')
         if practice.alerts or practice.guard or practice.halted:
             body += ["<h3>Its safety checks and alerts</h3>", safety_section(practice)]
+    if ai_news is not None:
+        body.append(ai_news_section(ai_news))
     if ict_cfg is not None and (ict_view is not None or ict_cfg.ict.enabled):
         body.append(ict_section(ict_view, ict_cfg, main))
     body.append(f'<footer>Refreshed {_esc(when(now.timestamp()))}. {_esc(times_note())} '
@@ -1018,7 +1099,8 @@ def refresh(main_cfg=None, practice_cfg=None, out_dir=None, now=None):
     main = load_track(m, "main") if m is not None else None
     practice = load_track(p, "practice") if p is not None else None
     view = ict_load(m) if m is not None else None  # the ICT test is set in the main configuration
-    return write(out_dir or PAGE_DIR, render(main, practice, now, view, m))
+    ai_news = ai_news_load(m)
+    return write(out_dir or PAGE_DIR, render(main, practice, now, view, m, ai_news))
 
 
 def url(cfg=None):
