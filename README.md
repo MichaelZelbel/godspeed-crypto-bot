@@ -150,6 +150,9 @@ The past test is `backtest ict`: it runs the same rules over Hyperliquid's histo
 test trades; Hyperliquid gives only about 17 days of them, so the main period is short and the archive grows with every
 run of the test) and keeps the last 14 days apart. `--candles 15m` runs the earlier 15-minute rule over its longer
 history, for comparison only.
+`--start` and `--end` give both lengths the same days, and each report file carries its candle length in its name
+(`ict-5m-...`, `ict-15m-...`), so the two never overwrite each other. A book that was started under the 15-minute rule
+never trades what was decided before it first ran on 5-minute candles.
 
 It is off until you switch it on (the installer installs its timer but never starts it, and an update leaves it as it
 was). As root:

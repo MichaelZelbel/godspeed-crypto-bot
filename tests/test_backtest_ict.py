@@ -16,7 +16,7 @@ from godspeed_crypto_bot.candles import CandleArchive
 from godspeed_crypto_bot.ledger import PERP_FEE
 from godspeed_crypto_bot.venue.hyperliquid import CANDLE_LIMIT, HyperliquidMarketData
 
-from .test_ict import LONG, WED, build, ny_ms
+from .test_ict import LONG, WED, build, five_minute, ny_ms
 
 RECORDED = Path(__file__).parent / "fixtures" / "hyperliquid_15m_recorded.json.gz"
 CANDLES = "15m"  # the cases below are the 15-minute rule, kept for `backtest ict --candles 15m`; 5 minutes is further down
@@ -91,7 +91,7 @@ def test_recorded_responses_give_a_known_report_for_all_three_variants(tmp_path,
     doc = json.loads(js.read_text(encoding="utf-8"))
     assert md.read_text(encoding="utf-8") == text
     assert text.splitlines()[0] == backtest_ict.FIRST_LINE == doc["first_line"] == "A test against the past, not a forecast."
-    assert md.parent == tmp_path / "state" / "backtests" and md.name == f"ict-{doc['period']['start']}-to-{doc['period']['end']}.md"
+    assert md.parent == tmp_path / "state" / "backtests" and md.name == f"ict-15m-{doc['period']['start']}-to-{doc['period']['end']}.md"
     assert list(doc["variants"]) == ["ict", "ict-no-fvg", "ict-no-sweep"]
 
     # the period: from the first day with a whole day before it, to the last complete New York day
@@ -570,5 +570,62 @@ def test_the_command_defaults_to_5_minutes_and_takes_candles_15m(tmp_path, recor
                      "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["candles"] == "15m"
     assert cli.main(["--state-dir", state, "--mode", "paper", "backtest", "trend", "--candles", "15m"]) == 1
+    assert cli.main(["--state-dir", state, "--mode", "paper", "backtest", "trend", "--candles", "5m"]) == 1  # given at all
     with pytest.raises(SystemExit):
         cli.main(["--state-dir", state, "--mode", "paper", "backtest", "ict", "--candles", "1m"])
+
+
+def hand_built_5m(overrides, n=288):
+    bars, _ = build(WED, five_minute(overrides), n=n, step=STEP5)
+    eth, _ = build(WED, {}, n=n, step=STEP5)
+    to_rows = lambda bs: [raw5(b.t, b.open, b.high, b.low, b.close) for b in bs]  # noqa: E731
+    return {"BTC": to_rows(bars), "ETH": to_rows(eth)}
+
+
+def raw5(t, o, h, lo, c):
+    return {"t": t, "T": t + STEP5 - 1, "o": str(o), "h": str(h), "l": str(lo), "c": str(c), "v": "1", "n": 1}
+
+
+def test_a_hole_inside_a_5_minute_trade_is_found_whatever_its_place_in_the_walk(tmp_path):
+    now = ny_ms(WED + timedelta(days=1), 1)
+    midnight = ny_ms(WED)
+    rows = hand_built_5m(WIN)
+
+    def go(name, drop):
+        kept = {c: [r for r in rs if r["t"] not in drop] for c, rs in rows.items()}
+        market = HyperliquidMarketData("mainnet", None, ("BTC", "ETH"), info=FakeInfo(kept, {}, interval="5m"))
+        _md, js, _t = run5(tmp_path / name, market, now)
+        return json.loads(js.read_text(encoding="utf-8"))["variants"]["ict"]
+
+    whole = go("whole", set())
+    assert [t["status"] for t in whole["trades"]] == ["won"] and whole["data_missing"] == 0
+    # the trade runs from the candle after the shift (57) to the one that reached the target (60): the missing 58 is
+    # one candle in, which a walk that steps 15 minutes (3 candles) from the first would jump over
+    for gone in (58, 59):
+        holed = go(f"hole{gone}", {midnight + gone * STEP5})
+        assert holed["trades"] == [] and holed["data_missing"] == 1, gone
+
+
+def test_the_report_names_the_candle_length_in_its_file_so_the_two_runs_keep_both(tmp_path, recorded, recorded5):
+    m5 = HyperliquidMarketData("mainnet", None, ("BTC", "ETH"),
+                               info=FakeInfo(recorded5["candles"], recorded5["funding"], interval="5m"))
+    start = date(2026, 12, 1)
+    md5, _js, _t = run5(tmp_path, m5, recorded5["now_ms"], start=start)
+    m15, _ = recorded_market(recorded)
+    md15, _js, _t = run(tmp_path, m15, recorded["now_ms"], start=start)
+    assert md5.name.startswith("ict-5m-2026-12-01-to-") and md15.name.startswith("ict-15m-2026-12-01-to-")
+    assert md5.exists() and md15.exists() and md5 != md15
+
+
+def test_the_short_history_sentence_is_only_for_history_that_really_limits_the_period(tmp_path, recorded5):
+    count = iter(range(10))
+
+    def report(**kw):
+        m5 = HyperliquidMarketData("mainnet", None, ("BTC", "ETH"),
+                                   info=FakeInfo(recorded5["candles"], recorded5["funding"], interval="5m"))
+        return json.loads(run5(tmp_path / f"r{next(count)}", m5, recorded5["now_ms"], **kw)[1].read_text(encoding="utf-8"))
+
+    assert report()["period"]["short_history"] is True
+    last_day = ict.ny_date(recorded5["now_ms"]) - timedelta(days=1)
+    assert report(end=last_day - timedelta(days=2))["period"]["short_history"] is False  # cut by --end
+    assert report(start=last_day - timedelta(days=5))["period"]["short_history"] is False  # cut by --start

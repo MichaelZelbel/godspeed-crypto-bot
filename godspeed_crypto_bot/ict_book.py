@@ -195,10 +195,28 @@ class IctBook:
         traded, if the capital setting changed)."""
         st = self.get("start")
         capital = float(self.cfg.ict.capital_usdc)
+        had_start = st is not None
         if st is None or (st["money"] != capital and not self.trades()):
             st = {"ts_ms": now_ms, "money": capital, "day": utc_day(now_ms), "since_id": 0}
             self.put("start", st)
+        if self.get("candles") != CANDLES:
+            # the rule this book decides on changed (the 15-minute build wrote no candle length): no setup whose shift
+            # closed before this moment is ever entered, however old the book's start is
+            self.put("candles", CANDLES)
+            if had_start:
+                self.put("rule_since", now_ms)
         return st
+
+    def since_ms(self, now_ms):
+        """Setups whose shift candle closed before this moment are never taken: the book's start, or the moment the
+        candle length it decides on took effect, whichever is later. Read-only (it is used before the lock is held)."""
+        st = self.get("start")
+        if st is None:
+            return now_ms
+        since = st["ts_ms"]
+        if self.get("candles") != CANDLES:
+            return max(since, now_ms)  # the first run of this rule: start() writes the moment down
+        return max(since, self.get("rule_since") or 0)
 
     def money(self):
         """The book's money: its starting money plus the net result of every trade closed since that start."""
@@ -308,8 +326,7 @@ class IctBook:
     # ---- reading the exchange (no lock held)
 
     def _fetch(self, now_ms, books_only=False):
-        start = self.get("start")
-        start_ts = start["ts_ms"] if start else now_ms
+        start_ts = self.since_ms(now_ms)
         setups, m1, gaps = [], {}, {}
         books = {coin: self.market.l2_book(self.instrument(coin)) for coin in COINS}
         if books_only:
@@ -348,7 +365,7 @@ class IctBook:
         start = self.start(now_ms)
         if self.live:
             self._practice_housekeeping(now_ms)
-        new = sum(self._add_setup(s) for s in data.setups if s.shift_ts + CANDLE_MS >= start["ts_ms"])
+        new = sum(self._add_setup(s) for s in data.setups if s.shift_ts + CANDLE_MS >= self.since_ms(now_ms))
         out = {"status": "ok", "new_setups": new}
         out["steps"], halted = self._walk(data)
         if self.live:
@@ -447,10 +464,16 @@ class IctBook:
     # ---- entry and exit
 
     def _todays_trades(self, ms):
+        """The day's trades as they stood at ``ms`` (the candle being walked), not as they are now: a trade that is
+        closed today but was still open at ``ms`` counts as open, and one that closed after ``ms`` has no result yet."""
         day = ict.ny_date(ms)
-        return [ict.DayTrade(t["coin"], t["status"] == "open", t["pnl_usdc"] or 0.0)
-                for t in self.trades("entry_ts IS NOT NULL AND entry_ts>=?", (ms - 2 * 86_400_000,))
-                if ict.ny_date(t["entry_ts"]) == day]
+        out = []
+        for t in self.trades("entry_ts IS NOT NULL AND entry_ts>=? AND entry_ts<=?", (ms - 2 * 86_400_000, ms)):
+            if ict.ny_date(t["entry_ts"]) != day:
+                continue
+            closed = t["exit_ts"] is not None and t["exit_ts"] <= ms and t["status"] != "open"
+            out.append(ict.DayTrade(t["coin"], not closed, (t["pnl_usdc"] or 0.0) if closed else 0.0))
+        return out
 
     def _enter(self, t, c):
         """Take the trade if the daily limits allow. False only when the order was not sent."""

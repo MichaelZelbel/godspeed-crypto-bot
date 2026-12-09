@@ -92,8 +92,6 @@ def test_no_candle_is_used_before_it_has_closed():
         kept = [b for b in bars if b.t + M5 <= cut_now]
         assert found(kept, cut_now) == cut  # the candles after the cut cannot change it
         assert [s for s in full if s.shift_ts + M5 <= cut_now] == cut
-    # an unclosed 5-minute candle is not a closed 15-minute one: the length decides what is closed
-    assert ict.find_setups("BTC", bars, shift_close, interval_ms=M15) == []
 
 
 def test_the_look_back_and_the_shift_window_are_counted_in_candles_not_minutes():
@@ -145,3 +143,30 @@ def test_the_variants_run_on_five_minutes_too():
     assert len(found(bars, now5(), "ict-no-fvg")) == 1
     assert ict.previous_day_levels(bars, WED, M5) == (1010, 1000)
     assert ict.previous_day_levels(bars, WED + timedelta(days=1), M5) is None  # the next day has too few candles
+
+
+def test_what_is_closed_depends_on_the_candle_length_given():
+    bars = five()
+    now = ny_ms(WED) + 60 * M5
+    on_5 = ict._prepare(bars, now, M5)
+    on_15 = ict._prepare(bars, now, M15)
+    assert on_5[-1].t == now - M5  # a 5-minute candle is closed 5 minutes after it opened
+    assert on_15[-1].t == now - M15  # the same list read as 15-minute candles: the last two have not closed
+    assert len(on_5) - len(on_15) == 2
+
+
+def test_a_hole_inside_the_look_back_stops_the_swing_by_time_not_by_candle_count():
+    sweep = 54
+    midnight = ny_ms(WED)
+
+    def swing_at(j):
+        return {j: LONG[12], sweep: LONG[16], sweep + 1: (1003, 1004, 1002, 1003), sweep + 2: LONG[17],
+                sweep + 3: LONG[18]}
+
+    # the swing high 32 candles back (160 minutes) counts
+    bars, _ = build(WED, swing_at(sweep - 32), n=140, step=M5)
+    assert len(found(bars, now5(n=140))) == 1
+    # a hole of 16 candles: the swing is 18 list places away but 34 candles of time away
+    bars, _ = build(WED, swing_at(sweep - 34), n=140, step=M5)
+    long_gone = [b for b in bars if not midnight + 30 * M5 <= b.t < midnight + 46 * M5]
+    assert found(long_gone, now5(n=140)) == []

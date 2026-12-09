@@ -439,7 +439,8 @@ def run(cfg, start=None, end=None, money=DEFAULT_MONEY, market=None, now_ms=None
                    "hold_out_never_looked_at": hold_start > RULES_FIXED_ON, "rules_fixed_on": RULES_FIXED_ON.isoformat(),
                    "days_not_tested": [d.isoformat() for d in not_tested],
                    "why": _why(first_data_ms, first_day, start, not_tested, candles),
-                   "short_history": not (start and start > first_day) and (main_end - period_start).days + 1 < HOLD_OUT_DAYS},
+                   "short_history": (not (start and start > first_day) and end_day == last_day
+                                     and (main_end - period_start).days + 1 < HOLD_OUT_DAYS)},
         "variants": variants,
         "assumptions": {"taker_fee": PERP_FEE, "slippage": {**MODEL_SLIPPAGE, "other": DEFAULT_SLIPPAGE},
                         "risk_share": 0.01, "max_gross": 3.0,
@@ -448,7 +449,7 @@ def run(cfg, start=None, end=None, money=DEFAULT_MONEY, market=None, now_ms=None
         "made": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     text = build_report(doc)
-    base = folder / (name or f"ict-{period_start}-to-{end_day}")
+    base = folder / (name or f"ict-{candles}-{period_start}-to-{end_day}")
     done = []
     folder.mkdir(parents=True, exist_ok=True)
     for path, body in ((base.with_suffix(".json"), json.dumps(doc, indent=1)), (base.with_suffix(".md"), text)):

@@ -765,3 +765,84 @@ def test_the_weeks_practice_line_counts_the_entries_the_exchange_did_not_fill(tm
     path, _ = report.weekly(r.cfg, r.store, today=date(2026, 1, 15), out_dir=r.cfg.state_path / "r")
     assert json.loads(path.with_suffix(".json").read_text())["ict"]["practice"]["week"]["not_entered"] == 1
     r.store.close()
+
+
+# ---------------------------------------------------------------------------------------------
+# A book that started under the 15-minute build and meets the 5-minute one (ticket 05)
+
+
+def _as_the_old_build_left_it(r):
+    """No 5-minute archive, and no candle length written in the state (the 15-minute build wrote none)."""
+    from pathlib import Path
+
+    for f in (Path(r.cfg.state_dir) / "candles").glob("*-5m.csv"):
+        f.unlink()
+    r.store.db.execute("DELETE FROM ict_state WHERE name IN ('candles', 'rule_since')")
+
+
+def test_the_first_run_of_the_5_minute_build_trades_nothing_decided_before_it(tmp_path, monkeypatch):
+    r = LiveRig(tmp_path / "up", monkeypatch, minutes={**FILL, **TARGET})
+    r.run(3, 0)  # the book started at 03:00 under the old build
+    _as_the_old_build_left_it(r)
+    r.run(6, 0)  # the setup (shift closed 04:45), its entry (04:50) and its target (05:10) are all in the past
+    r.run(6, 1)
+    assert r.rows() == [] and r.fake.sent == [] and r.orders() == []
+    assert r.book().get("rule_since") == at(6, 0) + 30_000 and r.book().get("candles") == "5m"
+    r.store.close()
+
+
+def test_a_setup_that_closes_after_the_build_changed_is_traded_as_usual(tmp_path, monkeypatch):
+    r = LiveRig(tmp_path / "up2", monkeypatch, minutes={**FILL, **TARGET})
+    r.run(3, 0)
+    _as_the_old_build_left_it(r)
+    r.run(4, 30)  # the new build's first run, before the shift candle closes (04:45)
+    r.run(4, 46)
+    r.run(4, 51)
+    [t] = r.rows()
+    assert t["status"] == "open" and r.sent("ioc") and r.sent("stop")
+    r.store.close()
+
+
+def test_a_closed_15_minute_trade_cannot_be_overlapped_by_a_back_filled_5_minute_one(tmp_path, monkeypatch):
+    r = LiveRig(tmp_path / "ov", monkeypatch, minutes={**FILL, **TARGET})
+    r.run(3, 0)
+    b = r.book()
+    # a trade the 15-minute rule took in BTC, open 04:35 to 05:30, closed before the upgrade
+    r.store.db.execute(
+        "INSERT INTO ict_trades(mode, network, coin, side, variant, sweep_ts, shift_ts, level, entry, stop, target, "
+        "entry_until_ts, session_end_ts, ny_day, status, walked_to, size, risk_usdc, entry_ts, entry_px, entry_fee, "
+        "exit_ts, exit_px, exit_fee, pnl_usdc, created_at, updated_at) VALUES (?,?,'BTC','long','ict',?,?,1000,1004,"
+        "998,1016,?,?,'2026-01-14','won',?,1.6,10,?,1004,0.7,?,1016,0.7,18,0,0)",
+        (*b.key, at(4, 0), at(4, 15), at(4, 30) + 3_600_000, at(16, 0), at(5, 31), at(4, 35), at(5, 30)))
+    _as_the_old_build_left_it(r)
+    r.run(6, 0)
+    assert [t["status"] for t in r.rows()] == ["won"] and r.fake.sent == []
+    r.store.close()
+
+
+def test_the_day_limits_see_a_trade_as_it_stood_at_the_candle_not_as_it_is_now(tmp_path):
+    r = Rig(tmp_path / "limits", minutes=FILL)
+    r.run(4, 44)
+    from tests.test_ict_book import add_row
+
+    # BTC: open 04:35 to 05:30 (closed now). At 04:50 it was still open, so a second BTC entry is refused.
+    add_row(r, shift_ts=2, status="won", entry_ts=at(4, 35), exit_ts=at(5, 30), entry_px=1004.0, size=1.0,
+            pnl_usdc=18.0, risk_usdc=10.0)
+    seen = r.book()._todays_trades(at(4, 50))
+    assert [(t.coin, t.open) for t in seen] == [("BTC", True)]
+    seen = r.book()._todays_trades(at(5, 40))
+    assert [(t.coin, t.open, t.pnl) for t in seen] == [("BTC", False, 18.0)]
+    r.store.close()
+
+
+def test_a_waiting_15_minute_setup_places_no_order_on_the_practice_exchange(tmp_path, monkeypatch):
+    late_fill = {at(4, 56): (1006, 1006, 1004, 1005)}
+    r = LiveRig(tmp_path / "leg", monkeypatch, minutes=late_fill)
+    start_and_find(r)
+    r.store.db.execute("UPDATE ict_trades SET entry_until_ts=shift_ts+?, walked_to=shift_ts+? WHERE status='waiting'",
+                       (900_000 + 3_600_000, 900_000))
+    r.run(4, 57)
+    r.run(6, 0)
+    [t] = r.rows()
+    assert t["status"] == "expired" and r.fake.sent == [] and r.orders() == []
+    r.store.close()
