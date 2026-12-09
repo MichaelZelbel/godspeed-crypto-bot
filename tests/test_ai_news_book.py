@@ -15,9 +15,10 @@ def bed(tmp_path):
     return records.Store(tmp_path / "bot.sqlite", "paper", "mainnet")
 
 
-def scored(store, source, source_id, asset, direction, fetched_at, scored_at=None, **overrides):
+def scored(store, source, source_id, asset, direction, fetched_at, scored_at=None, published_at=None, **overrides):
+    published_at = fetched_at - 10 if published_at is None else published_at
     event = news._event(source, source_id, f"https://{source}.test/{source_id}", "Event", "Body",
-                        fetched_at - 10, fetched_at)
+                        published_at, fetched_at)
     news.archive(store, [event])
     row = store.db.execute("SELECT * FROM news_events WHERE source=? AND source_id=?", (source, source_id)).fetchone()
     score = {"asset": asset, "event_type": "regulation", "direction": direction, "novelty": 0.8,
@@ -45,6 +46,39 @@ def test_two_sources_thresholds_and_scoring_cutoff_are_required(tmp_path):
     positive, adverse, ids = news_book.qualifying_scores(store, 100, 200)
     assert positive == {"BTC"} and adverse == set() and len(ids) == 2
     assert news_book.qualifying_scores(store, 160, 200)[0] == set()
+
+
+def test_historical_or_out_of_window_news_never_becomes_a_current_signal(tmp_path):
+    store = bed(tmp_path)
+    scored(store, "old-one", "1", "BTC", "positive", 150, published_at=50)
+    scored(store, "old-two", "2", "BTC", "positive", 160, published_at=60)
+    scored(store, "future-one", "3", "ETH", "positive", 170, published_at=201)
+    scored(store, "future-two", "4", "ETH", "positive", 180, published_at=202)
+    scored(store, "early-one", "5", "SOL", "positive", 170, scored_at=99, published_at=150)
+    scored(store, "early-two", "6", "SOL", "positive", 180, scored_at=99, published_at=160)
+    assert news_book.qualifying_scores(store, 100, 200)[:2] == (set(), set())
+
+
+def test_first_run_historical_feed_backlog_never_places_a_current_day_paper_trade(tmp_path):
+    store = bed(tmp_path)
+    scored(store, "archive-one", "1", "BTC", "positive", 99_950, published_at=50)
+    scored(store, "archive-two", "2", "BTC", "positive", 99_960, published_at=60)
+    out = news_book.run_day(store, date(2026, 12, 9), 100_000, PRICES, {}, {})
+    assert out["positive_assets"] == []
+    decision = store.db.execute("SELECT trades FROM news_book_decisions WHERE book='news'").fetchone()
+    assert json.loads(decision["trades"]) == []
+
+    for source, source_id in (("missing-one", "7"), ("missing-two", "8")):
+        event = news._event(source, source_id, f"https://{source}.test/{source_id}", "Event", "Body", None, 190)
+        news.archive(store, [event])
+        row = store.db.execute("SELECT id FROM news_events WHERE source=?", (source,)).fetchone()
+        store.db.execute(
+            "INSERT INTO news_scores(event_id,scored_at,prompt_version,prompt_hash,helper_path,status,asset,event_type,"
+            "direction,novelty,certainty,horizon,confidence,source_quality) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (row["id"], 195, news_score.PROMPT_VERSION, "p", "/helper", "valid", "BTC", "regulation",
+             "positive", 0.8, 0.8, "next_day", 0.8, 0.8),
+        )
+    assert news_book.qualifying_scores(store, 100, 200)[:2] == (set(), set())
 
 
 def test_news_book_is_long_only_unlevered_and_reserves_costs(tmp_path):

@@ -35,7 +35,8 @@ if [ "$ai_news" = "collect-score" ]; then
     -p WorkingDirectory="$STATE" -p Environment=PYTHONPATH="$CODE" \
     -p NoNewPrivileges=true -p PrivateTmp=true -p ProtectHome=read-only -p ProtectSystem=strict \
     -p ProtectKernelTunables=true -p ProtectControlGroups=true \
-    -p InaccessiblePaths=/etc/credstore.encrypted -p ReadWritePaths="$STATE" -p UMask=0007 \
+    -p InaccessiblePaths=/etc/credstore.encrypted -p ReadWritePaths="$STATE" \
+    -p ReadWritePaths="@GODSPEED@/.godspeed" -p ReadWritePaths="@ASSISTANT_HOME@" -p UMask=0007 \
     -p RestrictAddressFamilies="AF_INET AF_INET6 AF_UNIX" -p MemoryMax=768M -p CPUQuota=50% \
     "$PY" -m godspeed_crypto_bot.cli "$@"
 fi

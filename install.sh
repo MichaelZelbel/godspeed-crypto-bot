@@ -59,7 +59,6 @@ main() {
   case "$godspeed" in
     *[!A-Za-z0-9._/@+:=,~\ -]*) die "The folder name $godspeed has a character the installer cannot write safely into its settings; use a folder with only letters, digits and . _ / @ + : = , ~ - (and spaces), then run this line again." ;;
   esac
-
   # Godspeed's version, from its files (a native install) or by asking it (the Docker install asks inside its
   # container), then the comparison in awk: a release is newer than its own betas, and betas compare by number.
   gs_version() {
@@ -118,6 +117,19 @@ main() {
   have="$(gs_version || true)"
   [ -n "$have" ] || die "Godspeed Mission Control at $godspeed did not tell its version; start it, then run this line again."
   version_ok "$have" "$MINIMUM_GODSPEED" || die "Godspeed Mission Control $have is older than the $MINIMUM_GODSPEED that $DISPLAY needs; update Godspeed, then run this line again."
+  local assistant_descriptor="$godspeed/.godspeed/assistant.json" assistant_home=""
+  [ -r "$assistant_descriptor" ] || die "Godspeed Mission Control at $godspeed has no verified assistant descriptor; repair or update Godspeed, then run this line again."
+  command -v node >/dev/null 2>&1 || die "Node.js is needed to read Godspeed Mission Control's verified assistant; install it, then run this line again."
+  assistant_home="$(node -e 'const fs=require("fs"),d=JSON.parse(fs.readFileSync(process.argv[1],"utf8").replace(/^﻿/,""));if(d.verified!==true||typeof d.home!=="string"||!d.home)process.exit(2);process.stdout.write(d.home)' "$assistant_descriptor" 2>/dev/null)" \
+    || die "Godspeed Mission Control at $godspeed has not verified its assistant; repair or update Godspeed, then run this line again."
+  case "$assistant_home" in
+    /*) ;;
+    *) die "Godspeed Mission Control's verified assistant descriptor has no absolute home folder; repair or update Godspeed, then run this line again." ;;
+  esac
+  case "$assistant_home" in
+    *[!A-Za-z0-9._/@+:=,~\ -]*) die "Godspeed Mission Control's verified assistant home has a path the installer cannot secure; repair Godspeed, then run this line again." ;;
+  esac
+  [ -d "$assistant_home" ] || die "Godspeed Mission Control's verified assistant home is missing; repair or update Godspeed, then run this line again."
 
   # ---- the country question: asked once, answered by the person (their assistant asks them and passes --restricted)
   local QUESTION="Do you live in the United States or Ontario (Canada), or are you a resident or citizen of a country under international sanctions?"
@@ -231,7 +243,9 @@ main() {
 
   # ---- the units, rendered from the templates with the one name
   render() {
-    sed -e "s|@NAME@|$NAME|g" -e "s|@DISPLAY@|$DISPLAY|g" -e "s|@CODE@|$CODE|g" -e "s|@STATE@|$STATE|g" -e "s|@PAGE@|$PAGE|g" "$1"
+    sed -e "s|@NAME@|$NAME|g" -e "s|@DISPLAY@|$DISPLAY|g" -e "s|@CODE@|$CODE|g" \
+        -e "s|@STATE@|$STATE|g" -e "s|@PAGE@|$PAGE|g" -e "s|@GODSPEED@|$godspeed|g" \
+        -e "s|@ASSISTANT_HOME@|$assistant_home|g" "$1"
   }
   local f base ext
   for f in "$CODE"/deploy/templates/*.service "$CODE"/deploy/templates/*.timer; do

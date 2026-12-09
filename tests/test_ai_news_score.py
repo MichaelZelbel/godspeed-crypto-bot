@@ -127,3 +127,24 @@ def test_prompt_fingerprint_covers_the_template_and_event_fields(tmp_path):
     assert all(field in news_score.PROMPT_TEMPLATE for field in ("{source}", "{published_at}", "{fetched_at}",
                                                                  "{title}", "{body}"))
     assert news_score.prompt_hash(event) != news_score.prompt_hash(changed)
+
+
+def test_unscored_events_are_scored_newest_published_first(tmp_path):
+    store = records.Store(tmp_path / "bot.sqlite", "paper", "mainnet")
+    events = [
+        news._event("feed", "old", "https://example.test/old", "Old", "Body", 100, 300),
+        news._event("feed", "fresh", "https://example.test/fresh", "Fresh", "Body", 290, 295),
+        news._event("feed", "missing", "https://example.test/missing", "Missing", "Body", None, 310),
+    ]
+    news.archive(store, events)
+    helper = tmp_path / "model.mjs"
+    helper.write_text("// fixed fake helper", encoding="utf-8")
+    seen = []
+
+    def runner(_helper, _workspace, event):
+        seen.append(event["source_id"])
+        return json.dumps(VALID), "fake/model"
+
+    result = news_score.score_unscored(store, helper, tmp_path, runner=runner, limit=1)
+    assert result == {"events": 1, "valid": 1, "failed": 0}
+    assert seen == ["fresh"]

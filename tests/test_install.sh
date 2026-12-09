@@ -60,9 +60,12 @@ chmod 0755 "$INSTALL"
 # A stand-in Godspeed folder: what a native installation leaves that the installer reads.
 fake_godspeed() {  # fake_godspeed <dir> <version>
   local ref="0123456789abcdef0123456789abcdef01234567"
+  local assistant_home="$1-assistant"
   mkdir -p "$1/.godspeed/integrated-runtime/versions/$ref/notebook"
+  mkdir -p "$assistant_home"
   printf '%s\n' "$ref" > "$1/.godspeed/integrated-runtime/version"
   printf '{"name":"notebook","version":"%s"}\n' "$2" > "$1/.godspeed/integrated-runtime/versions/$ref/notebook/package.json"
+  printf '{"verified":true,"home":"%s"}\n' "$assistant_home" > "$1/.godspeed/assistant.json"
 }
 GS="$WORK/godspeed"; fake_godspeed "$GS" "2.0.0-beta.9"
 mkdir -p "$GS/skills/some-recipe"; echo "x" > "$GS/skills/some-recipe/SKILL.md"   # Godspeed already has a recipe room
@@ -85,6 +88,9 @@ fake_godspeed "$WORK/old" "2.0.0-beta.5"
 refuses "a Godspeed older than the minimum" "is older than the 2.0.0-beta.6" bash "$INSTALL" --godspeed "$WORK/old" --source "$WORK/none"
 fake_godspeed "$WORK/older" "1.9.0"
 refuses "a much older Godspeed" "is older than" bash "$INSTALL" --godspeed "$WORK/older" --source "$WORK/none"
+fake_godspeed "$WORK/no-assistant" "2.0.0"
+rm -f "$WORK/no-assistant/.godspeed/assistant.json"
+refuses "Godspeed without a verified assistant descriptor" "no verified assistant descriptor" bash "$INSTALL" --godspeed "$WORK/no-assistant" --source "$WORK/none"
 mkdir -p "$WORK/silent/.godspeed"
 refuses "a Godspeed that does not tell its version" "did not tell its version" bash "$INSTALL" --godspeed "$WORK/silent" --source "$WORK/none"
 refuses "an option it does not know" "Unknown option" bash "$INSTALL" --nonsense
@@ -156,9 +162,14 @@ grep -q "ImportCredential=$NAME" /etc/systemd/system/$NAME-daily.service && grep
   && grep -q "^User=$NAME" /etc/systemd/system/$NAME-daily.service && pass "hardening kept: own user, ReadWritePaths, ImportCredential" || fail "hardening lost"
 grep -q "^ProtectHome=read-only" /etc/systemd/system/$NAME-ai-news-score.service \
   && grep -q "^InaccessiblePaths=/etc/credstore.encrypted" /etc/systemd/system/$NAME-ai-news-score.service \
+  && grep -qF "ReadWritePaths=\"$GS/.godspeed\"" /etc/systemd/system/$NAME-ai-news-score.service \
+  && grep -qF "ReadWritePaths=\"$GS-assistant\"" /etc/systemd/system/$NAME-ai-news-score.service \
   && ! grep -q "ImportCredential" /etc/systemd/system/$NAME-ai-news-score.service \
   && ! grep -q "^User=$NAME" /etc/systemd/system/$NAME-ai-news-score.service \
   && pass "news scoring is root-only and receives no exchange credential" || fail "news scoring privilege boundary"
+grep -qF "ReadWritePaths=\"$GS/.godspeed\"" /usr/local/sbin/$NAME \
+  && grep -qF "ReadWritePaths=\"$GS-assistant\"" /usr/local/sbin/$NAME \
+  && pass "by-hand news scoring receives the same two writable Godspeed paths" || fail "by-hand news scoring paths"
 grep -q "^User=$NAME" /etc/systemd/system/$NAME-ai-news-paper.service \
   && grep -q "^ProtectHome=true" /etc/systemd/system/$NAME-ai-news-paper.service \
   && ! grep -q "ImportCredential" /etc/systemd/system/$NAME-ai-news-paper.service \
