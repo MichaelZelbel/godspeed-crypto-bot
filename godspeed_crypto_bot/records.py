@@ -374,6 +374,8 @@ CREATE TABLE IF NOT EXISTS news_book_runs (
     day TEXT NOT NULL UNIQUE,
     decision_ts REAL NOT NULL,
     previous_cutoff REAL NOT NULL,
+    reference_strategy TEXT NOT NULL,
+    reference_run_id INTEGER,
     prices TEXT NOT NULL,
     trend_targets TEXT NOT NULL,
     carry_targets TEXT NOT NULL,
@@ -446,6 +448,13 @@ class Store:
         for col in ("mode", "network"):  # alerts recorded before 2026-10-17 carry neither
             if col not in cols:
                 self.db.execute(f"ALTER TABLE alerts ADD COLUMN {col} TEXT")
+        news_run_cols = {r[1] for r in self.db.execute("PRAGMA table_info(news_book_runs)")}
+        if "reference_strategy" not in news_run_cols:
+            self.db.execute(
+                "ALTER TABLE news_book_runs ADD COLUMN reference_strategy TEXT NOT NULL DEFAULT 'mix'"
+            )
+        if "reference_run_id" not in news_run_cols:
+            self.db.execute("ALTER TABLE news_book_runs ADD COLUMN reference_run_id INTEGER")
 
     def close(self):
         self.db.close()

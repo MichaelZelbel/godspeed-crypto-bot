@@ -13,7 +13,7 @@ import json
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from . import records, strategy_file
+from . import news_book, records, strategy_file
 from .ledger import MODEL_SLIPPAGE, PERP_FEE, SPOT_FEE
 from .names import DISPLAY_NAME
 
@@ -151,7 +151,50 @@ def _ict_lines(doc):
     return lines + [""]
 
 
-def markdown(cfg, doc_week, doc_all, today, ict=None):
+def _ai_news_lines(doc):
+    lines = ["## AI news test (play money, separate books)", "",
+             f"Progress: {doc['decisions']} of {doc['needed']['decisions']} paper decisions and "
+             f"{doc['calendar_days']} of {doc['needed']['calendar_days']} calendar days.", ""]
+    for book, title in (("news", "News selection"), ("risk_gate", "News risk gate")):
+        perf = doc["books"][book]
+        lines += [f"- {title}: verdict {doc['verdicts'][book]}; return after costs {_pct(perf['return'])}; "
+                  f"excess over unchanged mix {_pct(perf.get('excess_return'))}; maximum drawdown "
+                  f"{_pct(-perf['max_drawdown'] if perf['max_drawdown'] is not None else None)}; first-half excess "
+                  f"{_pct(perf.get('excess_first_half_return'))}; second-half excess "
+                  f"{_pct(perf.get('excess_second_half_return'))}"]
+    if not doc["ready"]:
+        lines += ["", "No pass or stop verdict is made before both gates are met. After that, excess return must be "
+                  "above zero overall and in both chronological halves."]
+    lines += ["", "### News sources", ""]
+    lines += [f"- {row['source']}: {'fetched' if row['ok'] else 'failed'} at "
+              f"{datetime.fromtimestamp(row['fetched_at'], tz=timezone.utc).isoformat()}; {row['detail'] or ''}"
+              for row in doc["source_status"]]
+    if doc["events"]:
+        lines += ["", "### Latest stored events and frozen scores", ""]
+        for event in doc["events"]:
+            lines.append(
+                f"- {event['source']}: {event['title']} | published {event['published_at']} | fetched "
+                f"{event['fetched_at']} | scored {event['scored_at']} | {event['score_status']} "
+                f"{event['asset'] or ''} {event['event_type'] or ''} {event['direction'] or ''} "
+                f"{event['horizon'] or ''} novelty {event['novelty']} certainty {event['certainty']} confidence "
+                f"{event['confidence']} source quality {event['source_quality']} | source id {event['source_id']} | "
+                f"URL {event['url']} | content "
+                f"{event['content_hash']} | prompt {event['prompt_hash']} | helper {event['helper_hash']} | "
+                f"answer {event['raw_hash']} | route {event['model_route']}"
+            )
+    if doc["paper_decisions"]:
+        lines += ["", "### Latest paper decisions and trades", ""]
+        for decision in doc["paper_decisions"]:
+            lines.append(
+                f"- {decision['day']} {decision['book']}: funding {_usd(decision['funding'])}, fees "
+                f"{_usd(decision['fees'])}, slippage {_usd(decision['slippage'])}, equity "
+                f"{_usd(decision['equity'])}; reasons {decision['reasons']}; targets {decision['targets']}; "
+                f"trades {decision['trades']}"
+            )
+    return lines + [""]
+
+
+def markdown(cfg, doc_week, doc_all, today, ict=None, ai_news=None):
     lines = [
         f"# {DISPLAY_NAME}: week to {today}",
         "",
@@ -197,6 +240,8 @@ def markdown(cfg, doc_week, doc_all, today, ict=None):
         lines.append("")
     if ict:
         lines += _ict_lines(ict)
+    if ai_news:
+        lines += _ai_news_lines(ai_news)
     return "\n".join(lines)
 
 
@@ -205,11 +250,13 @@ def weekly(cfg, store, today: date | None = None, out_dir: Path | None = None):
     week = compare(store, today - timedelta(days=7), today)
     whole = compare(store)
     ict = ict_doc(cfg, store, today)
-    text = markdown(cfg, week, whole, today, ict)
+    ai_news = news_book.snapshot(store)
+    text = markdown(cfg, week, whole, today, ict, ai_news)
     out_dir = Path(out_dir or cfg.reports_path)
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"weekly-{cfg.mode}-{cfg.network}-{today}.md"
     path.write_text(text, encoding="utf-8")
     (out_dir / f"weekly-{cfg.mode}-{cfg.network}-{today}.json").write_text(
-        json.dumps({"week": week, "all": whole, **({"ict": ict} if ict else {})}, indent=1, default=str), encoding="utf-8")
+        json.dumps({"week": week, "all": whole, **({"ict": ict} if ict else {}), "ai_news": ai_news},
+                   indent=1, default=str), encoding="utf-8")
     return path, text

@@ -33,6 +33,9 @@ from . import (
     ict,
     keys,
     names,
+    news,
+    news_book,
+    news_score,
     outbox,
     page,
     report,
@@ -332,6 +335,9 @@ def main(argv=None):
     sub.add_parser("guard", help="the five-minute check: holdings, Unit peg, drawdown, margin")
     sub.add_parser("check-deadline", help="alert if today's run has not finished; API wallet expiry check")
     sub.add_parser("status", help="what the bot is doing, from its records")
+    p = sub.add_parser("ai-news", help="the paper-only AI news experiment")
+    p.add_argument("action", choices=("collect-score", "run"),
+                   help="collect-score: root reads fixed feeds and asks Godspeed's AI; run: update the paper books")
     p = sub.add_parser("ict", help="the ICT test, a second book that trades the ICT setup on paper: run (once a minute, "
                                    "by its timer), enable and disable (root), close (its open trades), open (how many are still open)")
     p.add_argument("action", choices=("run", "enable", "disable", "close", "open"))
@@ -525,7 +531,9 @@ def main(argv=None):
         code = _dispatch(args, cfg, store, notifier, rec)
         ict_changed = args.command == "ict" and isinstance(rec["outcome"], dict) and (
             rec["outcome"].get("steps") or rec["outcome"].get("new_setups"))
-        if args.command in REFRESHES or ict_changed or (before is not None and _activity(cfg, store) != before):
+        news_changed = args.command == "ai-news" and args.action == "run"
+        if args.command in REFRESHES or news_changed or ict_changed or (
+                before is not None and _activity(cfg, store) != before):
             page.auto_refresh()
         return code
     except BaseException as exc:
@@ -545,6 +553,51 @@ def _dispatch(args, cfg, store, notifier, rec=None):
     cmd = args.command
     if cmd == "status":
         _print(bot.status(cfg, store))
+        return 0
+    if cmd == "ai-news" and args.action == "collect-score":
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            raise PermissionError("ai-news collect-score runs only in its root service")
+        collected = news.collect(store)
+        helper = Path(cfg.godspeed_dir) / ".godspeed" / "model.mjs"
+        scored = news_score.score_unscored(store, helper, Path(cfg.godspeed_dir))
+        rec["outcome"] = {"collected": collected, "scored": scored}
+        _print(rec["outcome"])
+        return 0
+    if cmd == "ai-news" and args.action == "run":
+        now = datetime.now(timezone.utc)
+        row = store.db.execute(
+            "SELECT id, decision FROM runs WHERE day=? AND kind='daily' AND mode=? AND network=? AND status='complete' "
+            "AND decision IS NOT NULL LIMIT 1", (str(now.date()), store.mode, store.network)).fetchone()
+        if row is None:
+            raise DataNotReady("today's unchanged daily mix has no completed decision to copy yet")
+        decision = json.loads(row["decision"])
+        books = decision.get("books_after") or {}
+        if books.get("strategy") != "mix":
+            raise DataNotReady("today's completed decision is not the fixed unchanged mix")
+        scale = float(decision.get("scale", 0.0))
+        trend_book = (books.get("trend") or {}).get("q") or {}
+        carry_book = books.get("carry") or {}
+        carry_perp = carry_book.get("perp_q") or {}
+        carry_spot = carry_book.get("spot_q") or {}
+        trend_targets = {asset: float(trend_book.get(asset, 0.0)) * scale for asset in news_book.ASSETS}
+        carry_targets = {asset: {"perp": float(carry_perp.get(asset, 0.0)) * scale,
+                                  "spot": float(carry_spot.get(asset, 0.0)) * scale}
+                         for asset in news_book.ASSETS}
+        market = HyperliquidMarketData("mainnet")
+        mids = market.mids()
+        marks = market.perp_marks()
+        instruments = market.instruments()
+        prices = {asset: {"perp": marks[asset], "spot": mids[instruments[(asset, "spot")].name]}
+                  for asset in news_book.ASSETS}
+        end_ms = int(datetime(now.year, now.month, now.day, tzinfo=timezone.utc).timestamp() * 1000)
+        start_ms = end_ms - 86_400_000
+        funding_rates = {asset: sum(rate for _at, rate in market.funding_history(asset, start_ms, end_ms))
+                         for asset in news_book.ASSETS}
+        rec["outcome"] = news_book.run_day(
+            store, now.date(), now.timestamp(), prices, trend_targets, carry_targets, funding_rates,
+            reference_run_id=row["id"],
+        )
+        _print(rec["outcome"])
         return 0
     if cmd == "ict" and args.action == "close":  # what `ict disable` runs first, as the bot's user
         from . import ict_book
