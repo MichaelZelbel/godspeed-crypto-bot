@@ -228,6 +228,60 @@ CREATE TABLE IF NOT EXISTS chat_requests (
     said TEXT,
     UNIQUE(request, at)
 );
+CREATE TABLE IF NOT EXISTS ict_trades (
+    id INTEGER PRIMARY KEY,
+    mode TEXT NOT NULL,
+    network TEXT NOT NULL,
+    coin TEXT NOT NULL,
+    side TEXT NOT NULL,
+    variant TEXT NOT NULL,
+    sweep_ts INTEGER,
+    shift_ts INTEGER NOT NULL,
+    level REAL,
+    entry REAL NOT NULL,
+    stop REAL NOT NULL,
+    target REAL NOT NULL,
+    entry_until_ts INTEGER NOT NULL,
+    session_end_ts INTEGER NOT NULL,
+    fvg_low REAL,
+    fvg_high REAL,
+    ny_day TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT,
+    walked_to INTEGER NOT NULL,
+    size REAL,
+    risk_usdc REAL,
+    entry_ts INTEGER,
+    entry_px REAL,
+    entry_fee REAL,
+    exit_ts INTEGER,
+    exit_px REAL,
+    exit_fee REAL,
+    exit_reason TEXT,
+    pnl_usdc REAL,
+    r_result REAL,
+    venue_entry TEXT,
+    venue_exit TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE(mode, network, coin, side, variant, shift_ts)
+);
+CREATE TABLE IF NOT EXISTS ict_state (
+    mode TEXT NOT NULL,
+    network TEXT NOT NULL,
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (mode, network, name)
+);
+CREATE TABLE IF NOT EXISTS ict_equity (
+    mode TEXT NOT NULL,
+    network TEXT NOT NULL,
+    day TEXT NOT NULL,
+    money REAL NOT NULL,
+    equity REAL NOT NULL,
+    PRIMARY KEY (mode, network, day)
+);
 CREATE VIEW IF NOT EXISTS skipped_orders AS
     SELECT id, run_id, ts, mode, network, day, purpose, coin, market, side, size, decision_mid, notional, reason
     FROM orders WHERE status LIKE 'skipped%';
@@ -496,3 +550,13 @@ class Store:
             "UPDATE invocations SET finished_at=?, exit_code=?, outcome=?, error=?, retries=? WHERE id=?",
             (time.time(), exit_code, json.dumps(outcome, default=str) if outcome is not None else None, error,
              json.dumps(retries, default=str) if retries else None, inv_id))
+
+
+def ict_started(db, mode, network):
+    """Whether the ICT book has ever started on these records (plain SQL: the daily paths ask this before they load
+    the ICT code, so a server that never switched the test on never needs it)."""
+    try:
+        return db.execute("SELECT 1 FROM ict_state WHERE mode=? AND network=? AND name='start'",
+                          (mode, network)).fetchone() is not None
+    except sqlite3.Error:
+        return False

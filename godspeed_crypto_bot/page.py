@@ -3,7 +3,8 @@
 It shows the account against its starting money, a chart of the account and of what the backtest would have
 made on the same days, what the account holds now and which half of the strategy each holding belongs to,
 every trade (newest first) with the balance after it, funding and fees per day, the safety check's actions
-and every alert, and a short section for the practice exchange (testnet).
+and every alert, a short section for the practice exchange (testnet), and, when the ICT test has records or is
+switched on, its own section "ICT test" (play money, a second book that never touches the account above).
 
 Everything comes from bot.sqlite, opened read-only; nothing here touches the network or a key. The page
 names no wallet or API address. It is written to PAGE_DIR and served behind the owner's Godspeed sign-in, never on a
@@ -26,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from . import config, strategy_file
+from . import config, records, strategy_file
 from .names import DISPLAY_NAME
 from .names import PAGE_DIR as PAGE_DIR_NAME
 
@@ -801,13 +802,115 @@ def own_paragraph(cfg):
     return f'<p class="small"><b>Your own strategy, "{_esc(name)}".</b> {_esc(text)}</p>'
 
 
+# ---- the ICT test (ict_book.py): its own book, play money
+
+
+def ict_load(cfg):
+    """The ICT test's view from the records of ``cfg``'s database (read-only), or None when it has none."""
+    db = _connect(cfg.db_path)
+    if db is None:
+        return None
+    try:
+        if not records.ict_started(db, cfg.ict.mode, cfg.ict.network):
+            return None  # never switched on: the ICT code is not even loaded
+        from . import ict_book
+
+        return ict_book.view(db, cfg.ict.mode, cfg.ict.network)
+    finally:
+        db.close()
+
+
+def _r(x):
+    return "unknown" if x is None else f"{x:+.2f} R"
+
+
+def _side_words(t):
+    return f"{'long' if t['side'] == 'long' else 'short'} {name(t['coin'])}"
+
+
+def _ict_daily_result(v, main):
+    """The daily strategy's result over the days the ICT test has run, as a sentence."""
+    if main is None or not main.account:
+        return "The daily strategy has no recorded days yet."
+    days = [(d, value) for d, value, _at in main.account if d >= v["start"]["day"]]
+    if len(days) < 2:
+        return "The daily strategy has fewer than two recorded days since the ICT test started, so there is nothing to compare yet."
+    (d0, v0), (d1, v1) = days[0], days[-1]
+    return (f"Over the same days ({short_day(d0)} to {short_day(d1)}) the daily strategy's account went from "
+            f"{usd(v0)} to {usd(v1)} ({pct(v1 / v0 - 1 if v0 else None)}).")
+
+
+def ict_open_sentence(t):
+    words = _side_words(t)
+    words = words[0].upper() + words[1:]
+    return (f"{words}: bought at {price(t['entry_px'])}, stop {price(t['stop'])}, target "
+            f"{price(t['target'])}, {qty(t['size'])} {t['coin']}." if t["side"] == "long" else
+            f"{words}: sold at {price(t['entry_px'])}, stop {price(t['stop'])}, target "
+            f"{price(t['target'])}, {qty(t['size'])} {t['coin']}.")
+
+
+def ict_section(v, cfg, main=None):
+    """The page's section "ICT test", from ``ict_book.view``; v is None when it has no records yet."""
+    from . import ict_book
+
+    label = "play money, paper" if cfg.ict.mode == "paper" else f"play money on the {cfg.ict.network} practice exchange"
+    out = ['<h2 style="margin-top:44px">ICT test</h2>',
+           f'<p class="small"><span class="badge">{_esc(label)}</span> A second, separate book that tests one trading '
+           'idea on Bitcoin and Ether against real prices: after the market grabs the previous day\'s high or low and '
+           'turns, it enters in the gap the turn leaves, with a stop and a target twice as far. It has its own '
+           'money and never touches the account above.</p>']
+    if v is None:
+        out.append('<p class="muted">Switched on, with no trades yet. It looks for setups every minute during the '
+                   'London and New York morning sessions.</p>')
+        return "".join(out)
+    t = v["totals"]
+    net = t["net_usdc"]
+    cls = "up" if net >= 0 else "down"
+    out.append(
+        '<div class="card"><div class="grid">'
+        f'<div><b>Money now</b>{_esc(usdc(v["money"]))}</div>'
+        f'<div><b>Started with</b>{_esc(usdc(v["start"]["money"]))}</div>'
+        f'<div><b>Net result since the start</b><span class="{cls}">{_esc(usd(net, sign=True))}</span></div>'
+        f'<div><b>Closed trades</b>{t["trades"]}</div>'
+        f'<div><b>Wins and losses</b>{t["wins"]} won, {t["losses"]} lost</div>'
+        f'<div><b>Average result per trade</b>{_esc(_r(t["average_r"]))}</div></div>'
+        f'<p class="small muted" style="margin-top:10px">Results are after the exchange\'s fee and the price moves the '
+        f'order book would have cost. "R" is the money risked on one trade: +2 R means it won twice what it risked.</p></div>')
+    if v["verdict"] is not None:
+        out.append(f'<p><b>After {t["trades"]} closed trades, is the average result after costs above zero?</b> '
+                   f'{"Yes" if v["verdict"] else "No"} ({_esc(_r(t["average_r"]))} per trade).</p>')
+    else:
+        out.append(f'<p class="small muted">The plain question, whether the average result after costs is above zero, '
+                   f'is asked from {ict_book.MIN_TRADES_FOR_VERDICT} closed trades; so far {t["trades"]}.</p>')
+    out.append(f'<p class="small">{_esc(_ict_daily_result(v, main))}</p>')
+    if v["open"]:
+        out.append("<h3>Open trades</h3>")
+        out += [f'<div class="card"><p>{_esc(ict_open_sentence(r))}</p><div class="grid">'
+                f'<div><b>Opened</b>{_esc(when(r["entry_ts"] / 1000))}</div></div></div>' for r in v["open"]]
+    if v["waiting"]:
+        out.append(f'<p class="small muted">{len(v["waiting"])} setup(s) waiting for their entry price.</p>')
+    closed = list(reversed(v["closed"]))[:20]
+    if closed:
+        rows = "".join(
+            f'<tr><td>{_esc(when(r["exit_ts"] / 1000))}</td><td>{_esc(_side_words(r))}</td>'
+            f'<td>{_esc(price(r["entry_px"]))} to {_esc(price(r["exit_px"]))}</td><td>{_esc(_r(r["r_result"]))}</td>'
+            f'<td class="{"up" if r["pnl_usdc"] >= 0 else "down"}">{_esc(usd(r["pnl_usdc"], sign=True))}</td>'
+            f'<td>{_esc(ict_book.STATUS_WORDS.get(r["status"], r["status"]))}</td></tr>' for r in closed)
+        out.append(f"<h3>Its last {len(closed)} closed trades, newest first</h3>"
+                   '<div class="card"><table><thead><tr><th>Closed</th><th>Trade</th><th>Price</th><th>Result</th>'
+                   f'<th>USDC</th><th>How it ended</th></tr></thead><tbody>{rows}</tbody></table></div>')
+    else:
+        out.append('<p class="muted">No closed trades yet.</p>')
+    return "".join(out)
+
+
 def explain(strategy, cfg=None):
     if strategy_file.is_file_setting(strategy):
         return EXPLAIN.replace("{strategy_paragraph}", own_paragraph(cfg))
     return EXPLAIN.replace("{strategy_paragraph}", STRATEGY_PARAGRAPHS[strategy])
 
 
-def render(main, practice=None, now=None):
+def render(main, practice=None, now=None, ict_view=None, ict_cfg=None):
     now = now or datetime.now(timezone.utc)
     body = ['<main>', f'<h1>{_esc(DISPLAY_NAME)}</h1>',
             f'<p class="muted">How {_esc(DISPLAY_NAME)} is doing, refreshed after every daily run '
@@ -834,6 +937,8 @@ def render(main, practice=None, now=None):
                         f'{_esc(usd(total_fee))}.</p>')
         if practice.alerts or practice.guard or practice.halted:
             body += ["<h3>Its safety checks and alerts</h3>", safety_section(practice)]
+    if ict_cfg is not None and (ict_view is not None or ict_cfg.ict.enabled):
+        body.append(ict_section(ict_view, ict_cfg, main))
     body.append(f'<footer>Refreshed {_esc(when(now.timestamp()))}. {_esc(times_note())} '
                 'Numbers come from the bot\'s own records.</footer></main>')
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
@@ -877,7 +982,8 @@ def refresh(main_cfg=None, practice_cfg=None, out_dir=None, now=None):
     m, p = tracks(main_cfg, practice_cfg)
     main = load_track(m, "main") if m is not None else None
     practice = load_track(p, "practice") if p is not None else None
-    return write(out_dir or PAGE_DIR, render(main, practice, now))
+    view = ict_load(m) if m is not None else None  # the ICT test is set in the main configuration
+    return write(out_dir or PAGE_DIR, render(main, practice, now, view, m))
 
 
 def url(cfg=None):

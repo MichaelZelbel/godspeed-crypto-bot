@@ -1,7 +1,7 @@
 """godspeed-crypto-bot: the commands of Crypto Bot.
 
 Scheduled (systemd): run-daily 00:02 UTC, guard every 5 minutes, check-deadline 00:45 UTC, report weekly,
-terms-check weekly. By hand: status, flatten, halt, resume, keygen, preflight, go-live, configure, account-mode,
+terms-check weekly, and ict run every minute once the ICT test is switched on (ict enable). By hand: status, flatten, halt, resume, keygen, preflight, go-live, configure, account-mode,
 terms-accept, export, page, test-alert, strategy check, backtest, chat-door, and on testnet only selftest. run-daily, flatten, halt and resume refresh the owner's
 page afterwards, and so does a guard run that traded, moved money or alerted (page.py).
 """
@@ -221,6 +221,73 @@ def _relay(cfg, config_path):
     return 0
 
 
+def _flatten_ict(cfg, store, reason):
+    """Close the ICT test's open trades after the daily flatten. Returns what happened, as its own result."""
+    from . import ict_book
+
+    try:
+        closed = ict_book.flatten(cfg, store, reason)
+    except Exception as exc:  # noqa: BLE001 - reported on its own, never in place of the daily flatten's result
+        print(f"{names.NAME}: the ICT test's open trades could not be closed ({type(exc).__name__}: {exc}); "
+              f"run `{names.NAME} ict close` to try again. The daily flatten above is done.", file=sys.stderr)
+        return {"closed": 0, "error": f"{type(exc).__name__}: {exc}"}
+    if closed:
+        print(f"The ICT test's {closed} open trade(s) were closed too.", file=sys.stderr)
+    return {"closed": closed}
+
+
+def _ict_switch(args, path, run=godspeed.sh):
+    """root: ``ict enable`` writes the [ict] settings and starts the timer, ``ict disable`` stops it. The records stay."""
+    unit = f"{names.NAME}-ict.timer"
+    now = config.load(path)
+    if args.action == "disable":
+        # Its open trades are closed first (by the bot's user, who owns the records), so none is left open with no
+        # timer to watch it; if that fails, nothing is switched off and the person is told.
+        code, _out, err = run([uninstall.WRAPPER, "ict", "close"])
+        if code != 0:
+            print(f"{names.NAME}: the ICT test's open trades could not be closed ({(err or '').strip()[:160]}), so it "
+                  f"was not switched off. Try again in a minute: {names.NAME} ict disable", file=sys.stderr)
+            return 1
+        configure.set_value(path, "enabled", False, table="ict")
+        code, _out, err = run(["systemctl", "disable", "--now", unit])
+        if code != 0:
+            print(f"{names.NAME}: the ICT test is switched off in the settings, but its timer would not stop "
+                  f"({(err or '').strip()[:160]}); see: systemctl status {unit}", file=sys.stderr)
+            return 1
+        print("The ICT test is off: its open trades are closed and its timer is stopped. Its records and its page "
+              "section stay as they are; "
+              f"{names.NAME} ict enable starts it again.")
+        return 0
+    wanted = config.Ict(enabled=True, mode=args.ict_mode or now.ict.mode, network=args.ict_network or now.ict.network,
+                        capital_usdc=args.ict_capital if args.ict_capital is not None else now.ict.capital_usdc)
+    wanted.validate()  # one plain sentence if it is refused, and nothing is written
+    for key, value in (("mode", wanted.mode), ("network", wanted.network), ("capital_usdc", wanted.capital_usdc),
+                       ("enabled", True)):
+        configure.set_value(path, key, value, table="ict")
+    state = config.load(path).state_path
+    after_halt = state.joinpath("ICT-HALT").exists()
+    if after_halt:  # the owner's word to start again: a new, written-down start, made by the bot on its next run
+        state.joinpath("ICT-RESTART").write_text(json.dumps({"capital": args.ict_capital}) + "\n", encoding="utf-8")
+        state.joinpath("ICT-HALT").unlink(missing_ok=True)
+    code, _out, err = run(["systemctl", "enable", "--now", unit])
+    if code != 0:
+        print(f"{names.NAME}: the ICT test is switched on in the settings, but its timer would not start "
+              f"({(err or '').strip()[:160]}); see: systemctl status {unit}", file=sys.stderr)
+        return 1
+    if after_halt:
+        said = ("It had stopped after losing a quarter of its play money. It now starts again from a new starting "
+                "point, written down at its next run: "
+                + (f"{wanted.capital_usdc:g} USDC if it has never traded, otherwise " if args.ict_capital is not None else "")
+                + "the money it has now. Its earlier results stay in its records.")
+    else:
+        said = (f"It starts with {wanted.capital_usdc:g} USDC of play money (a test that has already traded keeps "
+                "the money it has).")
+    print(f"The ICT test is on. {said} It trades on paper, once a minute, on Bitcoin and Ether, and never touches "
+          f"your daily strategy. Its results show on the page under \"ICT test\" and in the weekly report. Switch it "
+          f"off any time with: {names.NAME} ict disable")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog=names.NAME, description=__doc__.splitlines()[0])
     ap.add_argument("--config", help=f"TOML file (default {config.DEFAULT_CONFIG})")
@@ -234,6 +301,13 @@ def main(argv=None):
     sub.add_parser("guard", help="the five-minute check: holdings, Unit peg, drawdown, margin")
     sub.add_parser("check-deadline", help="alert if today's run has not finished; API wallet expiry check")
     sub.add_parser("status", help="what the bot is doing, from its records")
+    p = sub.add_parser("ict", help="the ICT test, a second book that trades the ICT setup on paper: run (once a minute, "
+                                   "by its timer), enable and disable (root), close (its open trades)")
+    p.add_argument("action", choices=("run", "enable", "disable", "close"))
+    p.add_argument("--mode", dest="ict_mode", choices=config.ICT_MODES, help="enable: paper (the only one for now)")
+    p.add_argument("--network", dest="ict_network", choices=config.NETWORKS,
+                   help="enable: where its orders go when it trades for real (never mainnet)")
+    p.add_argument("--capital", dest="ict_capital", type=float, help="enable: its starting play money, in USDC")
     sub.add_parser("test-alert", help="queue one test message for your Godspeed's Telegram, to check that it arrives")
     p = sub.add_parser("uninstall", help=f"root: remove {names.DISPLAY_NAME} from this server (keeps records and settings unless --purge)")
     p.add_argument("--purge", action="store_true", help="also remove the records, settings and the encrypted key")
@@ -372,6 +446,8 @@ def main(argv=None):
                 print(f"{names.NAME}: {exc}", file=sys.stderr)
                 return 1
             return 0
+        if args.command == "ict" and args.action in ("enable", "disable"):  # root: edits the configuration, never the records
+            return _ict_switch(args, config.config_path(args.config))
         cfg, store, notifier = _context(args)
     except ValueError as exc:  # a setting the bot refuses: one plain sentence, and systemd must not retry
         print(f"{names.NAME}: {exc}", file=sys.stderr)
@@ -385,7 +461,9 @@ def main(argv=None):
     before = _activity(cfg, store) if args.command == "guard" else None
     try:
         code = _dispatch(args, cfg, store, notifier, rec)
-        if args.command in REFRESHES or (before is not None and _activity(cfg, store) != before):
+        ict_changed = args.command == "ict" and isinstance(rec["outcome"], dict) and (
+            rec["outcome"].get("steps") or rec["outcome"].get("new_setups"))
+        if args.command in REFRESHES or ict_changed or (before is not None and _activity(cfg, store) != before):
             page.auto_refresh()
         return code
     except BaseException as exc:
@@ -405,6 +483,24 @@ def _dispatch(args, cfg, store, notifier, rec=None):
     cmd = args.command
     if cmd == "status":
         _print(bot.status(cfg, store))
+        return 0
+    if cmd == "ict" and args.action == "close":  # what `ict disable` runs first, as the bot's user
+        from . import ict_book
+
+        with bot.trading_lock(cfg) as got:
+            if not got:
+                print("another trading process holds the lock; try again", file=sys.stderr)
+                return 1
+            closed = ict_book.flatten(cfg, store, "the ICT test was switched off")
+        rec["outcome"] = {"closed": closed}
+        _print(rec["outcome"])
+        return 0
+    if cmd == "ict":  # args.action is "run" here; enable and disable are handled before the records are opened
+        from . import ict_book
+
+        out = ict_book.run_once(cfg, store)
+        rec["outcome"] = out
+        _print(out)
         return 0
     if cmd == "test-alert":
         # Marked as a test in every mode (also live on mainnet), and not recorded as an alert: nothing happened.
@@ -539,7 +635,8 @@ def _dispatch(args, cfg, store, notifier, rec=None):
                 print("another trading process holds the lock; try again", file=sys.stderr)
                 return 1
             residual = bot.flatten(cfg, venue, store, notifier, args.reason, datetime.now(timezone.utc).date())
-        rec["outcome"] = {"flattened": not residual, "residual": residual, "halted": True}
+            ict_note = _flatten_ict(cfg, store, args.reason)  # its own open trades; a failure never hides the above
+        rec["outcome"] = {"flattened": not residual, "residual": residual, "halted": True, "ict": ict_note}
         _print(rec["outcome"])
         return 0 if not residual else 1
     raise SystemExit(f"unknown command {cmd}")

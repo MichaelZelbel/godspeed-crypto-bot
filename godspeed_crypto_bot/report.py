@@ -13,7 +13,7 @@ import json
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from . import strategy_file
+from . import records, strategy_file
 from .ledger import MODEL_SLIPPAGE, PERP_FEE, SPOT_FEE
 from .names import DISPLAY_NAME
 
@@ -102,7 +102,42 @@ def _usd(x):
     return "n/a" if x is None else f"{x:,.2f}"
 
 
-def markdown(cfg, doc_week, doc_all, today):
+def ict_doc(cfg, store, today: date):
+    """The ICT test's numbers for the week to ``today`` and since its start; None when it has no records."""
+    if not records.ict_started(store.db, cfg.ict.mode, cfg.ict.network):
+        return None  # never switched on: the ICT code is not even loaded
+    from . import ict_book
+
+    v = ict_book.view(store.db, cfg.ict.mode, cfg.ict.network)
+    if v is None:
+        return None
+    since = int(datetime.combine(today - timedelta(days=7), datetime.min.time(), tzinfo=timezone.utc).timestamp() * 1000)
+    week = [r for r in v["closed"] if r["exit_ts"] >= since]
+    return {"started": v["start"]["day"], "starting_money": v["start"]["money"], "money": v["money"],
+            "week": ict_book.stats(week), "all": v["totals"], "verdict": v["verdict"]}
+
+
+def _ict_lines(doc):
+    from . import ict_book
+
+    def line(title, s):
+        r = "n/a" if s["average_r"] is None else f"{s['average_r']:+.2f} R"
+        return (f"- {title}: {s['trades']} closed trades, {s['wins']} won, {s['losses']} lost, average {r} per trade, "
+                f"net {_usd(s['net_usdc'])} USDC after costs ({_usd(s['fees_usdc'])} USDC of fees)")
+
+    lines = ["## ICT test (play money, a separate book)", "",
+             f"Started {doc['started']} with {_usd(doc['starting_money'])} USDC; now {_usd(doc['money'])} USDC.",
+             line("Last 7 days", doc["week"]), line("Since the start", doc["all"])]
+    if doc["verdict"] is None:
+        lines.append(f"- Is the average result after costs above zero? Asked from {ict_book.MIN_TRADES_FOR_VERDICT} "
+                     f"closed trades; so far {doc['all']['trades']}.")
+    else:
+        lines.append(f"- Is the average result after costs above zero? {'Yes' if doc['verdict'] else 'No'}, over "
+                     f"{doc['all']['trades']} closed trades.")
+    return lines + [""]
+
+
+def markdown(cfg, doc_week, doc_all, today, ict=None):
     lines = [
         f"# {DISPLAY_NAME}: week to {today}",
         "",
@@ -146,6 +181,8 @@ def markdown(cfg, doc_week, doc_all, today):
         if doc["guard_actions"]:
             lines.append(f"- Guard actions: {doc['guard_actions']}")
         lines.append("")
+    if ict:
+        lines += _ict_lines(ict)
     return "\n".join(lines)
 
 
@@ -153,11 +190,12 @@ def weekly(cfg, store, today: date | None = None, out_dir: Path | None = None):
     today = today or datetime.now(timezone.utc).date()
     week = compare(store, today - timedelta(days=7), today)
     whole = compare(store)
-    text = markdown(cfg, week, whole, today)
+    ict = ict_doc(cfg, store, today)
+    text = markdown(cfg, week, whole, today, ict)
     out_dir = Path(out_dir or cfg.reports_path)
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"weekly-{cfg.mode}-{cfg.network}-{today}.md"
     path.write_text(text, encoding="utf-8")
     (out_dir / f"weekly-{cfg.mode}-{cfg.network}-{today}.json").write_text(
-        json.dumps({"week": week, "all": whole}, indent=1, default=str), encoding="utf-8")
+        json.dumps({"week": week, "all": whole, **({"ict": ict} if ict else {})}, indent=1, default=str), encoding="utf-8")
     return path, text
