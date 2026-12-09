@@ -25,7 +25,7 @@ for a in "$@"; do
   esac
   case "$prev:$a" in
     ai-news:collect-score) ai_news="collect-score" ;;
-    ai-news:run) ai_news="run" ;;
+    ai-news:r?n) ai_news="run" ;;
   esac
   prev="$a"
 done
