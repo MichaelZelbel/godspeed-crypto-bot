@@ -253,6 +253,8 @@ def parse_stop_response(resp, requested):
     if not statuses:
         return OrderResult("error", requested, error="no order status in response", raw=resp)
     s = statuses[0]
+    if isinstance(s, str) and s in RESTING_KEYS:  # Hyperliquid also answers a waiting trigger order as a bare word
+        return OrderResult("resting", requested, raw=resp)
     for key in RESTING_KEYS:
         if isinstance(s, dict) and key in s:
             oid = s[key].get("oid") if isinstance(s[key], dict) else None

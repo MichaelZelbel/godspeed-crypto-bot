@@ -542,9 +542,8 @@ def test_only_the_exact_typed_sentence_writes_the_ict_confirmation(golive_setup)
     assert type_it(r, path, sentence, run) == sentence
     assert r.cfg.ict_confirm_file.read_text() == sentence + "\n"
     assert not r.cfg.confirm_file.exists() and path.read_text() == 'mode = "paper"\n[ict]\nmode = "live"\nnetwork = "testnet"\n'
-    assert [c[-2:] for c in run.calls] == [["--ict", "--before-confirmation"], ["preflight", "--ict"]] or \
-        [c[-3:] for c in run.calls] == [["preflight", "--ict", "--before-confirmation"], ["--config", str(path), "preflight"]][:0] or \
-        all("--ict" in c and "--mode" not in c for c in run.calls)
+    assert len(run.calls) == 2 and all(c[1:3] == ["--config", str(path)] and "--mode" not in c for c in run.calls)
+    assert [c[3:] for c in run.calls] == [["preflight", "--ict", "--before-confirmation"], ["preflight", "--ict"]]
     assert keys.ict_live_problems(r.cfg) == []  # and the gate is now open
 
 

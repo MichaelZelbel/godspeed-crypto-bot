@@ -56,6 +56,10 @@ LOOKBACK_MS = 4 * 24 * 3_600_000  # 15-minute candles read for the setups: the p
 FAILURES_BEFORE_ALERT = 15
 PRACTICE_TRIES = 3  # one order and at most two retries in the same minute
 STUCK_ALERT_S = 15 * 60  # a close or a stop that keeps failing: one alert after this long
+STOP_LEFT = ("resting", "failed")  # a trade's stop that may still rest on the exchange
+STOP_CLEANUP = ("status NOT IN ('waiting','open') AND (stop_state IN ('resting','failed') OR EXISTS (SELECT 1 FROM "
+                "ict_orders o WHERE o.trade_id=ict_trades.id AND o.purpose='stop' AND o.status IN "
+                "('sent','resting','error')))")
 SAFETY_STOP_FACTOR = 2.0  # the safety stop sits this many stop distances from the practice fill
 SYNC_GIVE_UP_MS = 24 * 3_600_000  # the exchange's records of a closed trade are looked for this long
 DRIFT_SENTENCE = ("The practice exchange's prices drift from the real market, so its results differ from the "
@@ -268,14 +272,14 @@ class IctBook:
     def _halted_cleanup(self):
         """While halted nothing new is traded, but a safety stop left resting after its trade closed is still
         cancelled (reduce-only orders are never opened here)."""
-        if not self.live or not self.trades("status NOT IN ('waiting','open') AND stop_state='resting'"):
+        if not self.live or not self.trades(STOP_CLEANUP):
             return
         from . import bot
 
         try:
             with bot.trading_lock(self.cfg, wait=False) as got:
                 if got:
-                    for t in self.trades("status NOT IN ('waiting','open') AND stop_state='resting'"):
+                    for t in self.trades(STOP_CLEANUP):
                         self._cancel_stop(t)
         except keys.LiveNotAllowed:
             pass  # the gate is shut: nothing is signed
@@ -536,24 +540,47 @@ class IctBook:
         before a crash is found on the exchange and adopted, never sent twice."""
         return cloid_for("ict", *self.key, t["coin"], t["side"], t["variant"], t["shift_ts"], purpose, n)
 
-    def _record_order(self, t, purpose, n, cloid, is_buy, size, limit_px, mid, res):
+    def _intent(self, t, purpose, n, cloid, is_buy, size, limit_px, mid):
+        """Written down BEFORE an order is sent, so a client order id the exchange may know is never forgotten."""
+        self.store.db.execute(
+            "INSERT OR REPLACE INTO ict_orders(trade_id, ts, purpose, attempt, cloid, side, size, limit_px, mid, "
+            "status) VALUES (?,?,?,?,?,?,?,?,?,'sent')",
+            (t["id"], self.clock(), purpose, n, cloid, "buy" if is_buy else "sell", size, limit_px, mid))
+
+    def _settle(self, cloid, res):
         try:
             raw = json.dumps(res.raw)
         except (TypeError, ValueError):
             raw = str(res.raw)
         self.store.db.execute(
-            "INSERT OR REPLACE INTO ict_orders(trade_id, ts, purpose, attempt, cloid, side, size, limit_px, mid, "
-            "status, filled, avg_px, oid, error, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (t["id"], self.clock(), purpose, n, cloid, "buy" if is_buy else "sell", size, limit_px, mid, res.status,
-             res.filled, res.avg_px, res.oid, res.error, raw))
+            "UPDATE ict_orders SET status=?, filled=?, avg_px=?, oid=?, error=?, raw=? WHERE cloid=?",
+            (res.status, res.filled, res.avg_px, res.oid, res.error, raw, cloid))
 
-    def _ioc(self, t, pinst, is_buy, want, purpose, reduce_only):
+    def _mark(self, cloid, status):
+        self.store.db.execute("UPDATE ict_orders SET status=? WHERE cloid=?", (status, cloid))
+
+    def _ioc(self, t, pinst, is_buy, want, purpose, reduce_only, cap=None):
         """IOC orders at the practice exchange's own book, one and at most two retries in the same minute, for what
-        is still missing of ``want``. Returns (filled, cost, last error)."""
+        is still missing of ``want``. An order this attempt number already sent (before a crash) is found by its client
+        order id and counted once, never sent again. ``cap`` (an exit) says how much the exchange still holds on the
+        trade's side: nothing left means the trade is flat there already. Returns (filled, cost, last error, flat)."""
         v = self.practice()
         slip = self.cfg.limits.perp_slippage
         filled = cost = 0.0
         err = None
+        flat = False
+        for o in self.store.db.execute("SELECT * FROM ict_orders WHERE trade_id=? AND purpose=? AND status='sent' "
+                                       "ORDER BY id", (t["id"], purpose)).fetchall():
+            res = v.find_order(o["cloid"], o["size"])  # written down but never settled: what it did is taken up once
+            if res is None:
+                self._mark(o["cloid"], "unfilled")
+                continue
+            if res.filled and res.avg_px is None:
+                res.avg_px = o["limit_px"] or o["mid"]
+            self._settle(o["cloid"], res)
+            if res.filled:
+                filled += res.filled
+                cost += res.filled * res.avg_px
         for k in range(PRACTICE_TRIES):
             remaining = pinst.round_size(want - filled)
             if remaining <= 0:
@@ -561,15 +588,25 @@ class IctBook:
             mid = float(v.market.mids()[pinst.name])
             if not reduce_only and filled > 0 and remaining * mid < self.cfg.limits.min_order_usdc:
                 break  # what is left is under the minimum order: what filled stands
-            limit = pinst.round_price(mid * (1 + slip) if is_buy else mid * (1 - slip))
             n = self._attempt_no(t["id"], purpose)
             cloid = self._cloid(t, purpose, n)
             res = v.find_order(cloid, remaining)
             if res is None:
+                if cap is not None:
+                    room = pinst.round_size(cap())
+                    if room <= 0:
+                        flat = True
+                        break
+                    remaining = min(remaining, room)
+                limit = pinst.round_price(mid * (1 + slip) if is_buy else mid * (1 - slip))
+                self._intent(t, purpose, n, cloid, is_buy, remaining, limit, mid)
                 res = v.place_ioc(pinst, is_buy, remaining, limit, cloid, reduce_only)
+            else:
+                limit = res.avg_px or mid
+                self._intent(t, purpose, n, cloid, is_buy, remaining, limit, mid)
             if res.filled and res.avg_px is None:
                 res.avg_px = limit
-            self._record_order(t, purpose, n, cloid, is_buy, remaining, limit, mid, res)
+            self._settle(cloid, res)
             if res.filled:
                 filled += res.filled
                 cost += res.filled * res.avg_px
@@ -580,7 +617,7 @@ class IctBook:
                 break
             if k < PRACTICE_TRIES - 1:
                 self.sleep(0.5 * (k + 1))
-        return filled, cost, err
+        return filled, cost, err, flat
 
     def _trouble(self, t, kind, message, summary, act):
         """Something on the practice exchange keeps failing for this trade: remembered from the first failure, and
@@ -604,16 +641,46 @@ class IctBook:
         if qty * mid < self.cfg.limits.min_order_usdc:
             step = 10 ** -pinst.sz_decimals
             qty = round(math.ceil(self.cfg.limits.min_order_usdc / mid / step - 1e-9) * step, pinst.sz_decimals)
-        filled, cost, err = self._ioc(t, pinst, is_buy, qty, "entry", reduce_only=False)
+        filled, cost, err, _flat = self._ioc(t, pinst, is_buy, qty, "entry", reduce_only=False)
         if filled <= 0:
             raise NotEntered(err or "the order did not fill")
         self.update(t["id"], practice_open=filled, practice_entry_ts=ms_now(self.clock), practice_entry_size=filled,
                     practice_entry_px=cost / filled, stop_state=None)
         self._place_safety_stop(self.trade(t["id"]))
 
+    def _stop_attempts(self, t):
+        """Every stop order sent for this trade that may still rest: placed, answered "error" or never answered."""
+        return [dict(r) for r in self.store.db.execute(
+            "SELECT * FROM ict_orders WHERE trade_id=? AND purpose='stop' AND status IN ('sent','resting','error') "
+            "ORDER BY id", (t["id"],))]
+
+    def _clear_stops(self, t):
+        """Cancel, by client order id, every stop of this trade that may rest, then check that none is listed among the
+        exchange's open orders. Returns (all gone, the last error, whether a stop that rested had already gone, that
+        is, fired)."""
+        v = self.practice()
+        pinst = v.market.instruments()[(t["coin"], "perp")]
+        attempts = self._stop_attempts(t)
+        ok, err, fired = True, None, False
+        for o in attempts:
+            res = v.cancel(pinst, o["cloid"])
+            if res.status in ("cancelled", "gone"):
+                fired = fired or (res.status == "gone" and o["status"] == "resting")
+                self._mark(o["cloid"], res.status)
+            else:
+                ok, err = False, res.error or res.status
+        if ok and attempts:
+            ids = {o["cloid"].lower() for o in attempts}
+            oids = {o["oid"] for o in attempts if o["oid"] is not None}
+            listed = [x for x in v.open_orders() if str(x.get("cloid") or "").lower() in ids or x.get("oid") in oids]
+            if listed:
+                ok, err = False, "a stop of this trade is still among the open orders"
+        return ok, err, fired
+
     def _place_safety_stop(self, t):
         """The reduce-only safety stop, twice the stop distance from the practice fill: the net if the bot stops
-        running. A failure is kept and tried again every run, with one alert after 15 minutes."""
+        running. Any earlier stop of the trade is cancelled first, so there is never more than one. A failure is kept
+        and tried again every run, with one alert after 15 minutes."""
         v = self.practice()
         pinst = v.market.instruments()[(t["coin"], "perp")]
         long = t["side"] == "long"
@@ -625,10 +692,22 @@ class IctBook:
         trigger = pinst.round_price(trigger)
         n = self._attempt_no(t["id"], "stop")
         cloid = self._cloid(t, "stop", n)
-        res = v.find_order(cloid, size)
+        res = v.find_order(cloid, size)  # sent before a crash: adopted, not sent again
         if res is None:
+            ok, err, fired = self._clear_stops(t)
+            if fired:
+                self.update(t["id"], stop_state="gone", practice_note="the safety stop had already triggered")
+                return False
+            if not ok:
+                self.update(t["id"], stop_state="failed")
+                self._trouble(t, "stop", err, "the ICT test has a practice trade without its safety stop",
+                              "Ask your assistant to look at the practice account.")
+                return False
+            self._intent(t, "stop", n, cloid, not long, size, trigger, None)
             res = v.place_stop(pinst, not long, size, trigger, cloid)
-        self._record_order(t, "stop", n, cloid, not long, size, trigger, None, res)
+        else:
+            self._intent(t, "stop", n, cloid, not long, size, trigger, None)
+        self._settle(cloid, res)
         if res.status == "resting":
             self.update(t["id"], stop_cloid=cloid, stop_oid=res.oid, stop_px=trigger, stop_state="resting")
             self.drop(f"trouble:stop:{t['id']}")
@@ -637,66 +716,69 @@ class IctBook:
             self.update(t["id"], stop_cloid=cloid, stop_px=trigger, stop_state="gone",
                         practice_note="the safety stop triggered as soon as it was placed")
             return False
-        self.update(t["id"], stop_state="failed")
+        self.update(t["id"], stop_state="failed")  # an answer that is lost may still rest: it is cancelled next run
         self._trouble(t, "stop", res.error or res.status, "the ICT test has a practice trade without its safety stop",
                       "Ask your assistant to look at the practice account.")
         return False
 
     def _cancel_stop(self, t):
-        """Cancel the resting safety stop of a trade that is closed. True when none is left resting."""
-        if t["stop_state"] != "resting" or not t["stop_cloid"]:
+        """Cancel every safety stop of a trade that is closed and check none is left. True when none is."""
+        if t["stop_state"] not in STOP_LEFT and not self._stop_attempts(t):
             return True
-        v = self.practice()
-        res = v.cancel(v.market.instruments()[(t["coin"], "perp")], t["stop_cloid"])
-        if res.status in ("cancelled", "gone"):
-            self.update(t["id"], stop_state="cancelled" if res.status == "cancelled" else "gone")
+        ok, err, fired = self._clear_stops(t)
+        if ok:
+            self.update(t["id"], stop_state="gone" if fired else "cancelled")
             self.drop(f"trouble:stopcancel:{t['id']}")
             return True
-        self._trouble(t, "stopcancel", res.error or res.status,
+        self._trouble(t, "stopcancel", err,
                       "the ICT test left a safety stop resting on the practice exchange after its trade closed",
                       "Ask your assistant to cancel it on the practice account.")
         return False
 
     def _practice_exit(self, t, inst, ts_ms):
-        """Close the trade on the practice exchange: reduce-only IOC orders for what it holds, then cancel the safety
-        stop. True when the trade is flat there; False when it is not yet (tried again every run)."""
+        """Close the trade on the practice exchange: reduce-only IOC orders for what the TRADE holds (its recorded
+        practice size, never what the account holds; the account only caps an order), then cancel the safety stop.
+        True when the trade is flat there; False when it is not yet (tried again every run)."""
         t = self.trade(t["id"])
         open_size = t["practice_open"] or 0.0
         v = self.practice()
         long = t["side"] == "long"
         if open_size > 0:
             pinst = v.market.instruments()[(t["coin"], "perp")]
-            held = v.perp_size(t["coin"])
-            want = pinst.round_size(min(open_size, max(0.0, held if long else -held)))
+            want = pinst.round_size(open_size)
             now = ms_now(self.clock)
-            if want <= 0:  # the exchange is flat already: its safety stop closed the trade
-                self.update(t["id"], practice_open=0.0, practice_exit_ts=now,
-                            practice_note="the practice exchange held no such position any more (its safety stop closed it)")
+
+            def held():
+                size = v.perp_size(t["coin"])
+                return size if long else -size
+
+            filled, cost, err, flat = self._ioc(t, pinst, not long, want, "exit", reduce_only=True, cap=held)
+            if filled:
+                prev, prev_px = t["practice_exit_size"] or 0.0, t["practice_exit_px"] or 0.0
+                total = prev + filled
+                self.update(t["id"], practice_exit_size=total, practice_exit_ts=now,
+                            practice_exit_px=(prev * prev_px + cost) / total)
+            if flat or pinst.round_size(want - filled) <= 0:
+                note = {"practice_note": "the practice exchange held no such position any more (its safety stop "
+                                         "closed it)"} if flat else {}
+                self.update(t["id"], practice_open=0.0, **({"practice_exit_ts": now} if flat else {}), **note)
             else:
-                filled, cost, err = self._ioc(t, pinst, not long, want, "exit", reduce_only=True)
-                if filled:
-                    prev, prev_px = t["practice_exit_size"] or 0.0, t["practice_exit_px"] or 0.0
-                    total = prev + filled
-                    self.update(t["id"], practice_exit_size=total, practice_exit_ts=now,
-                                practice_exit_px=(prev * prev_px + cost) / total)
-                if pinst.round_size(want - filled) > 0:
-                    self.update(t["id"], practice_open=max(0.0, open_size - filled))
-                    self._trouble(t, "exit", err or "the exit did not fill",
-                                  "the ICT test cannot close a trade on the practice exchange",
-                                  "Ask your assistant to look at the practice account.")
-                    return False
-                self.update(t["id"], practice_open=0.0)
+                self.update(t["id"], practice_open=max(0.0, open_size - filled))
+                self._trouble(t, "exit", err or "the exit did not fill",
+                              "the ICT test cannot close a trade on the practice exchange",
+                              "Ask your assistant to look at the practice account.")
+                return False
             self.drop(f"trouble:exit:{t['id']}")
         self._cancel_stop(self.trade(t["id"]))
         return True
 
     def _practice_housekeeping(self, now_ms):
-        """Every run: a trade that is open without its safety stop gets one; a stop still resting after its trade
-        closed is cancelled."""
+        """Every run: a trade that is open without its safety stop gets one; a stop that may still rest after its
+        trade closed is cancelled."""
         for t in self.trades("status='open' AND practice_open>0 AND COALESCE(stop_state,'') NOT IN "
                              "('resting','gone')"):
             self._place_safety_stop(t)
-        for t in self.trades("status NOT IN ('waiting','open') AND stop_state='resting'"):
+        for t in self.trades(STOP_CLEANUP):
             self._cancel_stop(t)
 
     def _sync_practice(self, now_ms):
@@ -804,6 +886,9 @@ class IctBook:
                     continue
                 if self._exit(t, now_ms, status, self._latest_price(t, marks, prefer_marks), why):
                     closed += 1
+        if self.live:  # a stop that may still rest for a trade that is closed already
+            for t in self.trades(STOP_CLEANUP):
+                self._cancel_stop(t)
         return closed
 
     def _latest_price(self, t, marks, prefer_marks):
@@ -831,8 +916,7 @@ def run_once(cfg, store, notifier=None, market=None, clock=time.time, practice=N
 def flatten(cfg, store, reason, market=None, clock=time.time, notifier=None, practice=None, sleep=time.sleep):
     """Close the ICT book's open trades and drop its waiting ones (the daily ``flatten`` calls this, and
     ``ict close``, which ``ict disable`` runs first). Returns how many open trades were closed."""
-    if not store.db.execute("SELECT 1 FROM ict_trades WHERE mode=? AND network=? AND status IN ('waiting','open') "
-                            "LIMIT 1", (cfg.ict.mode, cfg.ict.network)).fetchone():
+    if not unfinished(cfg, store, waiting=True):
         return 0
     book = IctBook(cfg, store, market or mainnet_market(), notifier, clock, practice=practice, sleep=sleep)
     return book.close_everything("flattened", f"flatten: {reason}")
@@ -841,6 +925,17 @@ def flatten(cfg, store, reason, market=None, clock=time.time, notifier=None, pra
 def still_open(cfg, store):
     """How many of the ICT book's trades are still open (a close on the practice exchange that failed leaves one)."""
     return store.db.execute("SELECT COUNT(*) FROM ict_trades WHERE mode=? AND network=? AND status='open'",
+                            (cfg.ict.mode, cfg.ict.network)).fetchone()[0]
+
+
+def unfinished(cfg, store, waiting=False, any_live=False):
+    """How many of the ICT book's trades still need the practice exchange: open ones, and closed ones whose safety stop
+    may still rest there (and, with ``waiting``, trades waiting for their entry). ``any_live`` looks at every
+    practice-exchange trade ever recorded, whatever the book's present settings."""
+    where = f"(status='open' OR ({STOP_CLEANUP}))" if not waiting else f"(status IN ('waiting','open') OR ({STOP_CLEANUP}))"
+    if any_live:
+        return store.db.execute(f"SELECT COUNT(*) FROM ict_trades WHERE mode='live' AND {where}").fetchone()[0]
+    return store.db.execute(f"SELECT COUNT(*) FROM ict_trades WHERE mode=? AND network=? AND {where}",
                             (cfg.ict.mode, cfg.ict.network)).fetchone()[0]
 
 

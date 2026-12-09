@@ -11,6 +11,7 @@ trading gate (keys.live_problems) is the same one every trading command asks.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -130,6 +131,17 @@ def go_live(cfg, config_path, stdin=None, stdout=None, ask=input, run=godspeed.s
     problems = eligibility.problems(cfg)
     if problems:
         raise NotDone(problems[0])
+    if cfg.ict.mode == "live" and cfg.ict.network == cfg.network:  # the ICT test's practice trades share this account
+        code, out, _err = run([WRAPPER, "--config", str(config_path), "ict", "open"], timeout=60)
+        try:
+            count = int(json.loads(out or "{}").get("open", 0)) if code == 0 else None
+        except (ValueError, TypeError, AttributeError):
+            count = None
+        if count is None or count > 0:
+            raise NotDone("The ICT test " + ("could not be checked" if count is None else
+                          f"still has {count} open practice trade(s) or safety stop(s) on {cfg.network}") +
+                          f", and it shares this account's Bitcoin and Ether positions, so nothing was changed. "
+                          f"Close it first: {NAME} ict close, then run go-live again.")
     agent_file = keys.address_path(cfg)
     if not agent_file.is_file():
         raise NotDone(f"There is no key for {cfg.network} yet (run: {NAME} keygen --network {cfg.network}, "

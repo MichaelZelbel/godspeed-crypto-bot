@@ -338,3 +338,25 @@ def test_an_old_confirmation_from_version_0_1_is_refused_with_the_plain_explanat
     s.preflight_exit = [0, 0]
     assert go(s, sentence(s), cfg=live) == sentence(s)  # go-live asks for the new sentence; not "already live"
     assert not any("confirm" in p for p in keys_problems_with_key(live, s.agent))
+
+
+def test_the_daily_go_live_waits_while_the_ict_test_has_practice_trades_on_the_same_network(s):
+    import json
+
+    s.write(f'mode = "paper"\nnetwork = "testnet"\nmaster_address = "{MASTER}"\ncapital_cap_usdc = 500\n'
+            '[ict]\nenabled = true\nmode = "live"\nnetwork = "testnet"\n')
+    asked = []
+
+    def run(argv, timeout=0):
+        asked.append(argv)
+        return 0, json.dumps({"open": 1}), ""
+
+    s.run = run
+    with pytest.raises(golive.NotDone, match="ICT test still has 1 open practice trade.*nothing was changed"):
+        go(s, "")
+    assert asked[0][-2:] == ["ict", "open"] and len(asked) == 1 and nothing_written(s)
+    asked.clear()
+    s.run = lambda argv, timeout=0: (asked.append(argv) or (1, "", "no"))
+    with pytest.raises(golive.NotDone, match="could not be checked"):
+        go(s, "")
+

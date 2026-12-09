@@ -264,6 +264,22 @@ def _ict_switch(args, path, run=godspeed.sh):
               f"{names.NAME} ict enable starts it again.")
         return 0
     master = getattr(args, "ict_master", None)
+    changing = ((args.ict_mode or now.ict.mode) != now.ict.mode or (args.ict_network or now.ict.network) != now.ict.network
+                or (master is not None and master != now.ict.master_address))
+    if changing and now.ict.mode == "live":
+        # trades or stops that live on the practice exchange are tied to the mode, network and account they were made
+        # under: none may be open when those change (the bot's user reads the records, root cannot)
+        code, out, err = run([uninstall.WRAPPER, "ict", "open"])
+        try:
+            count = int(json.loads(out or "{}").get("open", 0)) if code == 0 else None
+        except (ValueError, TypeError, AttributeError):
+            count = None
+        if count is None or count > 0:
+            what = ("could not be checked" if count is None else
+                    f"has {count} open practice trade(s) or safety stop(s)")
+            print(f"{names.NAME}: the ICT test {what}, so its mode, network or account was not changed. Close them "
+                  f"first: {names.NAME} ict close, then try again.", file=sys.stderr)
+            return 1
     wanted = config.Ict(enabled=True, mode=args.ict_mode or now.ict.mode, network=args.ict_network or now.ict.network,
                         capital_usdc=args.ict_capital if args.ict_capital is not None else now.ict.capital_usdc,
                         master_address=master if master is not None else now.ict.master_address)
@@ -316,8 +332,8 @@ def main(argv=None):
     sub.add_parser("check-deadline", help="alert if today's run has not finished; API wallet expiry check")
     sub.add_parser("status", help="what the bot is doing, from its records")
     p = sub.add_parser("ict", help="the ICT test, a second book that trades the ICT setup on paper: run (once a minute, "
-                                   "by its timer), enable and disable (root), close (its open trades)")
-    p.add_argument("action", choices=("run", "enable", "disable", "close"))
+                                   "by its timer), enable and disable (root), close (its open trades), open (how many are still open)")
+    p.add_argument("action", choices=("run", "enable", "disable", "close", "open"))
     p.add_argument("--mode", dest="ict_mode", choices=config.ICT_MODES,
                    help="enable: paper, or live (orders on the practice exchange, never real money)")
     p.add_argument("--network", dest="ict_network", choices=config.NETWORKS,
@@ -532,7 +548,18 @@ def _dispatch(args, cfg, store, notifier, rec=None):
                 print("another trading process holds the lock; try again", file=sys.stderr)
                 return 1
             closed = ict_book.flatten(cfg, store, "the ICT test was switched off")
-        rec["outcome"] = {"closed": closed}
+            left = ict_book.unfinished(cfg, store)
+        rec["outcome"] = {"closed": closed, "still_open": left}
+        _print(rec["outcome"])
+        if left:  # the practice exchange did not take the close: the caller (ict disable) must not go on as if it had
+            print(f"The ICT test still has {left} open practice trade(s) or safety stop(s) the practice exchange did "
+                  f"not close; try again in a minute: {names.NAME} ict close", file=sys.stderr)
+            return 1
+        return 0
+    if cmd == "ict" and args.action == "open":  # what `ict enable` asks, as the bot's user, before changing the account
+        from . import ict_book
+
+        rec["outcome"] = {"open": ict_book.unfinished(cfg, store, waiting=True, any_live=True)}
         _print(rec["outcome"])
         return 0
     if cmd == "ict":  # args.action is "run" here; enable and disable are handled before the records are opened
