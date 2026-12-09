@@ -5,7 +5,7 @@ checked on a hand-built trade."""
 
 import gzip
 import json
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -16,10 +16,11 @@ from godspeed_crypto_bot.candles import CandleArchive
 from godspeed_crypto_bot.ledger import PERP_FEE
 from godspeed_crypto_bot.venue.hyperliquid import CANDLE_LIMIT, HyperliquidMarketData
 
-from .test_ict import LONG, WED, build, ny_ms
+from .test_ict import LONG, WED, build, five_minute, ny_ms
 
 RECORDED = Path(__file__).parent / "fixtures" / "hyperliquid_15m_recorded.json.gz"
-STEP = ict.INTERVAL_MS
+CANDLES = "15m"  # the cases below are the 15-minute rule, kept for `backtest ict --candles 15m`; 5 minutes is further down
+STEP = ict.CANDLE_MS[CANDLES]
 
 
 @pytest.fixture(scope="module")
@@ -32,8 +33,9 @@ class FakeInfo:
     """Hyperliquid's info endpoint answering from rows in its own formats: candleSnapshot returns at most 5,000
     candles (the latest of the range), fundingHistory 500 rows a page."""
 
-    def __init__(self, candles, funding, fail_after=None, sizes=3):
+    def __init__(self, candles, funding, fail_after=None, sizes=3, interval="15m"):
         self.candles, self.funding, self.fail_after, self.sizes = candles, funding, fail_after, sizes
+        self.interval = interval
         self.calls = []
 
     def _count(self, what):
@@ -49,7 +51,7 @@ class FakeInfo:
 
     def candles_snapshot(self, name, interval, start, end):
         self._count(("candles", name, start, end))
-        assert interval == "15m"
+        assert interval == self.interval
         rows = [r for r in self.candles[name] if start <= r["t"] <= end]
         return rows[-CANDLE_LIMIT:]
 
@@ -76,6 +78,7 @@ def cfg_in(tmp_path):
 
 
 def run(tmp_path, market, now_ms, **kw):
+    kw.setdefault("candles", CANDLES)
     return backtest_ict.run(cfg_in(tmp_path), market=market, now_ms=now_ms, sleep=lambda s: None, **kw)
 
 
@@ -88,7 +91,7 @@ def test_recorded_responses_give_a_known_report_for_all_three_variants(tmp_path,
     doc = json.loads(js.read_text(encoding="utf-8"))
     assert md.read_text(encoding="utf-8") == text
     assert text.splitlines()[0] == backtest_ict.FIRST_LINE == doc["first_line"] == "A test against the past, not a forecast."
-    assert md.parent == tmp_path / "state" / "backtests" and md.name == f"ict-{doc['period']['start']}-to-{doc['period']['end']}.md"
+    assert md.parent == tmp_path / "state" / "backtests" and md.name == f"ict-15m-{doc['period']['start']}-to-{doc['period']['end']}.md"
     assert list(doc["variants"]) == ["ict", "ict-no-fvg", "ict-no-sweep"]
 
     # the period: from the first day with a whole day before it, to the last complete New York day
@@ -96,7 +99,7 @@ def test_recorded_responses_give_a_known_report_for_all_three_variants(tmp_path,
             for c, rows in recorded["candles"].items()}
     last_day = ict.ny_date(recorded["now_ms"]) - timedelta(days=1)
     first_day = ict.ny_date(max(b[0].t for b in bars.values())) + timedelta(days=1)
-    while any(ict.previous_day_levels(bars[c], first_day) is None for c in bars):
+    while any(ict.previous_day_levels(bars[c], first_day, STEP) is None for c in bars):
         first_day += timedelta(days=1)
     p = doc["period"]
     assert (p["start"], p["end"]) == (first_day.isoformat(), last_day.isoformat())
@@ -123,7 +126,7 @@ def test_recorded_responses_give_a_known_report_for_all_three_variants(tmp_path,
         # the setups are exactly what ict.find_setups finds, and every trade came from one of them
         lo, hi = ict._ny_ms(first_day, 0), ict._ny_ms(last_day + timedelta(days=1), 0)
         skipped = set(p["days_not_tested"])
-        found = sum(1 for c in bars for s in ict.find_setups(c, bars[c], hi, name)
+        found = sum(1 for c in bars for s in ict.find_setups(c, bars[c], hi, name, interval_ms=STEP)
                     if lo <= s.shift_ts + STEP <= hi and ict.ny_date(s.shift_ts).isoformat() not in skipped)
         assert v["main"]["setups"] + v["hold_out"]["setups"] == found
         for t in trades:
@@ -228,7 +231,7 @@ def test_paging_stops_where_the_history_ends_and_the_archive_keeps_what_was_fetc
     asked = [c for c in info.calls if c[0] == "candles" and c[1] == "BTC"]
     assert len(asked) == 2  # the latest 5,000, then the 1,200 before them, where the history ends
     archive = CandleArchive(tmp_path / "state")
-    assert len(archive.read("BTC")) == n and archive.read("BTC")[0].t == first
+    assert len(archive.read("BTC", interval=CANDLES)) == n and archive.read("BTC", interval=CANDLES)[0].t == first
     assert doc["candles_fetched"] == {"BTC": n, "ETH": n}
     assert doc["period"]["start"] == (ict.ny_date(first) + timedelta(days=1)).isoformat()
 
@@ -239,15 +242,15 @@ def test_the_archive_is_used_and_extended_on_a_second_run_without_refetching(tmp
     market, _ = recorded_market(recorded)
     run(tmp_path, market, earlier)
     archive = CandleArchive(tmp_path / "state")
-    held_first, held_last = archive.read("BTC")[0].t, archive.last_open("BTC")
-    assert held_last >= earlier - 2 * STEP and len(archive.read("BTC")) < len(recorded["candles"]["BTC"])
+    held_first, held_last = archive.read("BTC", interval=CANDLES)[0].t, archive.last_open("BTC", CANDLES)
+    assert held_last >= earlier - 2 * STEP and len(archive.read("BTC", interval=CANDLES)) < len(recorded["candles"]["BTC"])
 
     market2, info2 = recorded_market(recorded)
     _md, js, _t = run(tmp_path, market2, now)
     for _k, _coin, a, b in (c for c in info2.calls if c[0] == "candles"):
         assert a > held_last or b < held_first  # nothing the archive holds is asked for again
-    assert archive.last_open("BTC") == recorded["candles"]["BTC"][-1]["t"]
-    assert len(archive.read("BTC")) == len(recorded["candles"]["BTC"])
+    assert archive.last_open("BTC", CANDLES) == recorded["candles"]["BTC"][-1]["t"]
+    assert len(archive.read("BTC", interval=CANDLES)) == len(recorded["candles"]["BTC"])
 
     # the same report as one made from nothing
     fresh_market, _ = recorded_market(recorded)
@@ -262,7 +265,7 @@ def test_a_third_run_with_nothing_new_fetches_no_candles_it_holds(tmp_path, reco
     run(tmp_path, market, recorded["now_ms"])
     again, info = recorded_market(recorded)
     run(tmp_path, again, recorded["now_ms"])
-    held_first = CandleArchive(tmp_path / "state").read("BTC")[0].t
+    held_first = CandleArchive(tmp_path / "state").read("BTC", interval=CANDLES)[0].t
     assert all(c[3] < held_first for c in info.calls if c[0] == "candles")
 
 
@@ -326,12 +329,12 @@ def test_the_command_runs_backtest_ict_and_other_arguments_are_unchanged(tmp_pat
     monkeypatch.setattr("godspeed_crypto_bot.ict_book.mainnet_market", lambda coins=("BTC", "ETH"): market)
     monkeypatch.setattr(backtest_ict.time, "time", lambda: recorded["now_ms"] / 1000)
     state = str(tmp_path / "state")
-    assert cli.main(["--state-dir", state, "--mode", "paper", "backtest", "ict", "--money", "500"]) == 0
+    assert cli.main(["--state-dir", state, "--mode", "paper", "backtest", "ict", "--candles", "15m", "--money", "500"]) == 0
     out = capsys.readouterr()
     assert out.out.startswith("A test against the past, not a forecast.") and "written:" in out.err
     doc = json.loads(next((tmp_path / "state" / "backtests").glob("ict-*.json")).read_text(encoding="utf-8"))
     assert doc["money"] == 500.0
-    assert cli.main(["--state-dir", state, "--mode", "paper", "backtest", "ict", "--json"]) == 0
+    assert cli.main(["--state-dir", state, "--mode", "paper", "backtest", "ict", "--candles", "15m", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["money"] == 1000.0
     # another strategy does not take --money
     assert cli.main(["--state-dir", state, "--mode", "paper", "backtest", "trend", "--money", "5"]) == 1
@@ -399,11 +402,11 @@ def test_inner_holes_the_exchange_still_holds_are_fetched_into_the_archive(tmp_p
     rows = full_day_rows(WIN)
     gone = ny_ms(WED) + 20 * STEP
     archive = CandleArchive(tmp_path / "state")
-    archive.append("BTC", [ict.Bar(r["t"], 1, 1, 1, 1) for r in rows["BTC"] if r["t"] != gone])
-    archive.append("ETH", [ict.Bar(r["t"], 1, 1, 1, 1) for r in rows["ETH"]])
+    archive.append("BTC", [ict.Bar(r["t"], 1, 1, 1, 1) for r in rows["BTC"] if r["t"] != gone], CANDLES)
+    archive.append("ETH", [ict.Bar(r["t"], 1, 1, 1, 1) for r in rows["ETH"]], CANDLES)
     market, info = market_from(rows)  # the exchange holds everything
     run(tmp_path, market, ny_ms(WED + timedelta(days=1), 1), start=WED)
-    assert [r.t for r in archive.read("BTC")] == [r["t"] for r in rows["BTC"]]
+    assert [r.t for r in archive.read("BTC", interval=CANDLES)] == [r["t"] for r in rows["BTC"]]
     assert ("candles", "BTC", gone, gone) in info.calls
 
 
@@ -455,11 +458,12 @@ def scripted(monkeypatch, plan):
         outcomes[(coin, shift)] = ict.TradeOutcome(status, midnight + a * 4 * STEP, 100.0, midnight + b * 4 * STEP,
                                                    exit_px, 2.0 if status == "won" else -1.0)
         setups.append(s)
-    monkeypatch.setattr(ict, "find_setups", lambda coin, bs, now, variant="ict": [s for s in setups if s.coin == coin])
+    monkeypatch.setattr(ict, "find_setups", lambda coin, bs, now, variant="ict", interval_ms=None: [s for s in setups if s.coin == coin])
     monkeypatch.setattr(ict, "walk_trade", lambda s, cs: outcomes[(s.coin, s.shift_ts)])
     insts = {"BTC": Inst, "ETH": Inst}
     rates = {"BTC": [], "ETH": []}
-    return backtest_ict.simulate_variant("ict", bars, rates, insts, 1000.0, midnight, midnight + 96 * STEP)
+    return backtest_ict.simulate_variant("ict", bars, rates, insts, 1000.0, midnight, midnight + 96 * STEP,
+                                           candles=CANDLES)
 
 
 def test_each_daily_limit_refuses_a_trade_and_it_is_counted(monkeypatch):
@@ -473,3 +477,155 @@ def test_each_daily_limit_refuses_a_trade_and_it_is_counted(monkeypatch):
     _f, taken, refusals, _m = scripted(monkeypatch, [("BTC", 6, 7, "lost"), ("ETH", 8, 9, "lost"), ("ETH", 10, 11, "won")])
     assert len(taken) == 2 and dict(refusals) == {"the day's loss limit is reached": 1}
     assert sum(t["pnl"] for t in taken) <= -20
+
+
+# ---- the 5-minute rule (the default) and the 15-minute comparison
+
+RECORDED_5M = Path(__file__).parent / "fixtures" / "hyperliquid_5m_recorded.json.gz"
+STEP5 = ict.CANDLE_MS["5m"]
+
+
+@pytest.fixture(scope="module")
+def recorded5():
+    with gzip.open(RECORDED_5M, "rt", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def run5(tmp_path, market, now_ms, **kw):
+    return backtest_ict.run(cfg_in(tmp_path), market=market, now_ms=now_ms, sleep=lambda s: None, **kw)
+
+
+def test_recorded_5_minute_responses_give_a_known_report_on_the_default_candles(tmp_path, recorded5):
+    info = FakeInfo(recorded5["candles"], recorded5["funding"], interval="5m")
+    market = HyperliquidMarketData("mainnet", None, ("BTC", "ETH"), info=info)
+    md, js, text = run5(tmp_path, market, recorded5["now_ms"])  # no candles argument: the book's 5 minutes
+    doc = json.loads(js.read_text(encoding="utf-8"))
+    assert doc["candles"] == "5m"
+    lines = text.splitlines()
+    assert lines[0] == backtest_ict.FIRST_LINE
+    assert any(line.startswith("Candles: 5-minute candles. This is the rule the ICT book trades.") for line in lines[:12])
+    p = doc["period"]
+    assert p["hold_out_days"] == 14 and p["main_days"] + p["hold_out_days"] == p["days"]
+    assert "5,000 candles of 5 minutes, about 17 days" in p["why"]
+    # about 17 days of 5-minute candles: the main period is short, and the report says why in a plain sentence
+    assert p["short_history"] is True
+    assert "The main period is short" in text and "only about 17 days of 5-minute candles" in text
+    # the setups are exactly what the rule finds on these candles
+    bars = {c: [ict.Bar(r["t"], float(r["o"]), float(r["h"]), float(r["l"]), float(r["c"])) for r in rows]
+            for c, rows in recorded5["candles"].items()}
+    lo = ict._ny_ms(date.fromisoformat(p["start"]), 0)
+    hi = ict._ny_ms(date.fromisoformat(p["end"]) + timedelta(days=1), 0)
+    skipped = set(p["days_not_tested"])
+    for name, v in doc["variants"].items():
+        found = sum(1 for c in bars for s in ict.find_setups(c, bars[c], hi, name, interval_ms=STEP5)
+                    if lo <= s.shift_ts + STEP5 <= hi and ict.ny_date(s.shift_ts).isoformat() not in skipped)
+        assert v["main"]["setups"] + v["hold_out"]["setups"] == found
+        assert v["main"]["trades"] + v["hold_out"]["trades"] == len(v["trades"])
+        for t in v["trades"]:
+            assert t["fees"] == pytest.approx(t["size"] * (t["entry_px"] + t["exit_px"]) * PERP_FEE)
+    got = {n: (v["main"]["setups"], v["hold_out"]["setups"], v["main"]["trades"], v["hold_out"]["trades"],
+               round(v["main"]["net_usdc"], 2), round(v["hold_out"]["net_usdc"], 2)) for n, v in doc["variants"].items()}
+    assert got == KNOWN_5M, got
+
+
+KNOWN_5M = {
+    "ict": (0, 12, 0, 7, 0.0, -83.13),
+    "ict-no-fvg": (0, 39, 0, 11, 0.0, -67.85),
+    "ict-no-sweep": (14, 107, 5, 27, -60.6, -90.68),
+}  # (main setups, hold-out setups, main trades, hold-out trades, main net USDC, hold-out net USDC)
+
+
+def test_the_15_minute_comparison_names_its_candles_and_says_the_book_does_not_trade_it(tmp_path, recorded):
+    market, _ = recorded_market(recorded)
+    _md, js, text = run(tmp_path, market, recorded["now_ms"])  # CANDLES = "15m" for these cases
+    doc = json.loads(js.read_text(encoding="utf-8"))
+    assert doc["candles"] == "15m" and doc["period"]["short_history"] is False
+    assert "Candles: 15-minute candles. This is the earlier 15-minute rule" in text
+    assert "the book does not trade it" in text and "The main period is short" not in text
+    assert "5,000 candles of 15 minutes, about 52 days" in doc["period"]["why"]
+
+
+def test_the_two_candle_lengths_keep_separate_archives(tmp_path, recorded, recorded5):
+    run(tmp_path, recorded_market(recorded)[0], recorded["now_ms"])
+    state = tmp_path / "state"
+    assert CandleArchive(state).read("BTC", interval="5m") == []  # the 15-minute run left the 5-minute file alone
+    assert CandleArchive(state).read("BTC", interval="15m")
+    info = FakeInfo(recorded5["candles"], recorded5["funding"], interval="5m")
+    run5(tmp_path, HyperliquidMarketData("mainnet", None, ("BTC", "ETH"), info=info), recorded5["now_ms"])
+    assert CandleArchive(state).read("BTC", interval="5m") and CandleArchive(state).read("BTC", interval="15m")
+
+
+def test_the_command_defaults_to_5_minutes_and_takes_candles_15m(tmp_path, recorded5, recorded, monkeypatch, capsys):
+    info5 = FakeInfo(recorded5["candles"], recorded5["funding"], interval="5m")
+    market5 = HyperliquidMarketData("mainnet", None, ("BTC", "ETH"), info=info5)
+    monkeypatch.setattr("godspeed_crypto_bot.ict_book.mainnet_market", lambda coins=("BTC", "ETH"): market5)
+    monkeypatch.setattr(backtest_ict.time, "time", lambda: recorded5["now_ms"] / 1000)
+    state = str(tmp_path / "state")
+    assert cli.main(["--state-dir", state, "--mode", "paper", "backtest", "ict", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["candles"] == "5m"
+    market15, _ = recorded_market(recorded)
+    monkeypatch.setattr("godspeed_crypto_bot.ict_book.mainnet_market", lambda coins=("BTC", "ETH"): market15)
+    monkeypatch.setattr(backtest_ict.time, "time", lambda: recorded["now_ms"] / 1000)
+    assert cli.main(["--state-dir", str(tmp_path / "s15"), "--mode", "paper", "backtest", "ict", "--candles", "15m",
+                     "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["candles"] == "15m"
+    assert cli.main(["--state-dir", state, "--mode", "paper", "backtest", "trend", "--candles", "15m"]) == 1
+    assert cli.main(["--state-dir", state, "--mode", "paper", "backtest", "trend", "--candles", "5m"]) == 1  # given at all
+    with pytest.raises(SystemExit):
+        cli.main(["--state-dir", state, "--mode", "paper", "backtest", "ict", "--candles", "1m"])
+
+
+def hand_built_5m(overrides, n=288):
+    bars, _ = build(WED, five_minute(overrides), n=n, step=STEP5)
+    eth, _ = build(WED, {}, n=n, step=STEP5)
+    to_rows = lambda bs: [raw5(b.t, b.open, b.high, b.low, b.close) for b in bs]  # noqa: E731
+    return {"BTC": to_rows(bars), "ETH": to_rows(eth)}
+
+
+def raw5(t, o, h, lo, c):
+    return {"t": t, "T": t + STEP5 - 1, "o": str(o), "h": str(h), "l": str(lo), "c": str(c), "v": "1", "n": 1}
+
+
+def test_a_hole_inside_a_5_minute_trade_is_found_whatever_its_place_in_the_walk(tmp_path):
+    now = ny_ms(WED + timedelta(days=1), 1)
+    midnight = ny_ms(WED)
+    rows = hand_built_5m(WIN)
+
+    def go(name, drop):
+        kept = {c: [r for r in rs if r["t"] not in drop] for c, rs in rows.items()}
+        market = HyperliquidMarketData("mainnet", None, ("BTC", "ETH"), info=FakeInfo(kept, {}, interval="5m"))
+        _md, js, _t = run5(tmp_path / name, market, now)
+        return json.loads(js.read_text(encoding="utf-8"))["variants"]["ict"]
+
+    whole = go("whole", set())
+    assert [t["status"] for t in whole["trades"]] == ["won"] and whole["data_missing"] == 0
+    # the trade runs from the candle after the shift (57) to the one that reached the target (60): the missing 58 is
+    # one candle in, which a walk that steps 15 minutes (3 candles) from the first would jump over
+    for gone in (58, 59):
+        holed = go(f"hole{gone}", {midnight + gone * STEP5})
+        assert holed["trades"] == [] and holed["data_missing"] == 1, gone
+
+
+def test_the_report_names_the_candle_length_in_its_file_so_the_two_runs_keep_both(tmp_path, recorded, recorded5):
+    m5 = HyperliquidMarketData("mainnet", None, ("BTC", "ETH"),
+                               info=FakeInfo(recorded5["candles"], recorded5["funding"], interval="5m"))
+    start = date(2026, 12, 1)
+    md5, _js, _t = run5(tmp_path, m5, recorded5["now_ms"], start=start)
+    m15, _ = recorded_market(recorded)
+    md15, _js, _t = run(tmp_path, m15, recorded["now_ms"], start=start)
+    assert md5.name.startswith("ict-5m-2026-12-01-to-") and md15.name.startswith("ict-15m-2026-12-01-to-")
+    assert md5.exists() and md15.exists() and md5 != md15
+
+
+def test_the_short_history_sentence_is_only_for_history_that_really_limits_the_period(tmp_path, recorded5):
+    count = iter(range(10))
+
+    def report(**kw):
+        m5 = HyperliquidMarketData("mainnet", None, ("BTC", "ETH"),
+                                   info=FakeInfo(recorded5["candles"], recorded5["funding"], interval="5m"))
+        return json.loads(run5(tmp_path / f"r{next(count)}", m5, recorded5["now_ms"], **kw)[1].read_text(encoding="utf-8"))
+
+    assert report()["period"]["short_history"] is True
+    last_day = ict.ny_date(recorded5["now_ms"]) - timedelta(days=1)
+    assert report(end=last_day - timedelta(days=2))["period"]["short_history"] is False  # cut by --end
+    assert report(start=last_day - timedelta(days=5))["period"]["short_history"] is False  # cut by --start

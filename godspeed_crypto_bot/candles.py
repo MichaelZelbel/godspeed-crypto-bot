@@ -1,4 +1,4 @@
-"""The 15-minute candle archive: closed candles kept in the state folder, one file per coin and interval.
+"""The candle archive (1-minute, 5-minute and 15-minute): closed candles kept in the state folder, one file per coin and interval.
 
 The ICT book appends what it reads from the exchange every minute; the backtest of the ICT setup reads the same
 files. A candle is identified by its open time (milliseconds since the epoch, UTC): appending a candle whose open
@@ -17,14 +17,15 @@ from pathlib import Path
 
 from .ict import Bar
 
-INTERVALS = ("1m", "15m")
+INTERVALS = ("1m", "5m", "15m")
+DEFAULT_INTERVAL = "5m"  # the length the ICT book trades; a caller that wants another names it
 
 
 class CandleArchive:
     def __init__(self, state_dir):
         self.root = Path(state_dir) / "candles"
 
-    def path(self, coin: str, interval: str = "15m") -> Path:
+    def path(self, coin: str, interval: str = DEFAULT_INTERVAL) -> Path:
         if interval not in INTERVALS:
             raise ValueError(f"interval must be one of {INTERVALS}, not {interval!r}")
         if not coin.isalnum():
@@ -45,7 +46,7 @@ class CandleArchive:
             except ValueError:
                 continue
 
-    def append(self, coin: str, candles, interval: str = "15m") -> int:
+    def append(self, coin: str, candles, interval: str = DEFAULT_INTERVAL) -> int:
         """Store the candles whose open time is not stored yet (oldest first). Returns how many were added."""
         path = self.path(coin, interval)
         have = {row[0] for row in self._rows(path)}
@@ -65,7 +66,7 @@ class CandleArchive:
             os.fsync(fh.fileno())
         return len(fresh)
 
-    def read(self, coin: str, start_ms: int | None = None, end_ms: int | None = None, interval: str = "15m") -> list:
+    def read(self, coin: str, start_ms: int | None = None, end_ms: int | None = None, interval: str = DEFAULT_INTERVAL) -> list:
         """The stored candles with open time in [start_ms, end_ms] (either end open), oldest first, as ``Bar``."""
         out = {}
         for t, o, h, lo, c, _v in self._rows(self.path(coin, interval)):
@@ -73,6 +74,6 @@ class CandleArchive:
                 out[t] = Bar(t, o, h, lo, c)
         return [out[t] for t in sorted(out)]
 
-    def last_open(self, coin: str, interval: str = "15m") -> int | None:
+    def last_open(self, coin: str, interval: str = DEFAULT_INTERVAL) -> int | None:
         """The open time of the newest stored candle, or None when there is none."""
         return max((row[0] for row in self._rows(self.path(coin, interval))), default=None)

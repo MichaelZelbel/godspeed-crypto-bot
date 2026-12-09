@@ -30,6 +30,7 @@ from . import (
     export,
     godspeed,
     golive,
+    ict,
     keys,
     names,
     outbox,
@@ -382,6 +383,9 @@ def main(argv=None):
     p.add_argument("--end", type=date.fromisoformat, help="last day to test (default: yesterday, the last closed day)")
     p.add_argument("--json", action="store_true", help="print the JSON report instead of the Markdown one")
     p.add_argument("--money", type=float, help="ict only: the money the test starts with, in USDC (default 1000)")
+    p.add_argument("--candles", choices=tuple(ict.CANDLE_MS), default=None,
+                   help="ict only: the candle length to test on (default 5m, the rule the ICT book trades; 15m is the "
+                        "earlier rule, for comparison)")
     p.add_argument("--out-name", type=_report_name, help=argparse.SUPPRESS)  # the chat door's own name for the report
     p = sub.add_parser("chat-door", help="root: make the assistant's crypto-bot folder and put its recipe in place")
     p.add_argument("--version", default="", help="the release being installed (kept with the recipe)")
@@ -442,9 +446,11 @@ def main(argv=None):
             try:
                 if args.strategy == "ict":  # the ICT setup and its two variants (backtest_ict.py)
                     md, js, text = backtest_ict.run(cfg, args.start, args.end, 1000.0 if args.money is None else args.money,
-                                                    name=args.out_name)
+                                                    name=args.out_name, candles=args.candles or ict.BOOK_CANDLES)
                 elif args.money is not None:
                     raise backtest.BacktestError("--money is only for the ict test.")
+                elif args.candles is not None:
+                    raise backtest.BacktestError("--candles is only for the ict test.")
                 else:
                     md, js, text = backtest.run(cfg, args.strategy, args.start, args.end, name=args.out_name)
             except backtest.BacktestError as exc:

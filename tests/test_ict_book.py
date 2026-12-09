@@ -30,11 +30,12 @@ from godspeed_crypto_bot import (
     report,
     uninstall,
 )
-from godspeed_crypto_bot.ict import INTERVAL_MS
+from godspeed_crypto_bot.ict import BOOK_INTERVAL_MS as INTERVAL_MS
+from godspeed_crypto_bot.ict import CANDLE_MS
 from godspeed_crypto_bot.names import NAME
 from godspeed_crypto_bot.venue.base import IntradayCandle, MarketData
 from tests.conftest import INSTRUMENTS, Calls
-from tests.test_ict import LONG, WED, build, mirrored, ny_ms
+from tests.test_ict import LONG, WED, build, five_minute, mirrored, ny_ms
 
 ROOT = Path(__file__).resolve().parent.parent
 MINUTE = 60_000
@@ -52,7 +53,7 @@ class Clock:
 
 
 class IctMarket(MarketData):
-    """BTC (and, when given, ETH) candles: the 15-minute bars given, and 1-minute candles flat at ``flat`` except
+    """BTC (and, when given, ETH) candles: the 5-minute bars given, and 1-minute candles flat at ``flat`` except
     where scripted. As Hyperliquid's candleSnapshot does, it serves only the latest ``cap`` candles of an interval
     (5,000) and up to the clock's now, the running candle included. ``held`` says whether the trading lock is held
     (the book must not read the exchange while it is)."""
@@ -77,7 +78,7 @@ class IctMarket(MarketData):
             raise ConnectionError("the exchange is not answering")
         bars, minutes = self.data[inst.coin]
         last = min(end_ms, self.clock.now_ms)
-        if interval == "15m":
+        if interval == "5m":
             out = [IntradayCandle(b.t, b.t + INTERVAL_MS - 1, b.open, b.high, b.low, b.close)
                    for b in bars if b.t <= self.clock.now_ms]
         elif not bars:
@@ -88,7 +89,7 @@ class IctMarket(MarketData):
                 o, h, lo, c = minutes.get(t, (self.flat,) * 4)
                 out.append(IntradayCandle(t, t + MINUTE - 1, o, h, lo, c))
                 t += MINUTE
-        out = out[-self.cap:]  # only the latest candles exist, whatever range is asked
+        out = out[-(self.cap if interval == "1m" else 5000):]  # only the latest candles exist, whatever range is asked
         return [c for c in out if start_ms <= c.t <= last]
 
     def l2_book(self, inst):
@@ -118,7 +119,8 @@ class Rig:
         self.cfg.ict.enabled = True
         self.store = records.Store(self.cfg.db_path, self.cfg.mode, self.cfg.network)
         self.clock = Clock()
-        bars, _ = build(WED, mirrored(overrides or LONG) if short else (overrides or LONG), n=n)
+        scenario = mirrored(overrides or LONG) if short else (overrides or LONG)
+        bars, _ = build(WED, five_minute(scenario), n=n * 3, step=INTERVAL_MS)
         self.market = IctMarket(self.clock, bars, flat, minutes, bars if eth_minutes is not None else None,
                                 eth_minutes, cap)
         self.factory = lambda: self.market
@@ -261,6 +263,68 @@ def test_a_stretch_that_was_missed_is_caught_up_in_order_with_one_entry_and_no_s
     assert r.key() == before and len(r.rows()) == 1
     for rr in (every, r):
         rr.store.close()
+
+
+def test_the_book_fetches_archives_and_decides_on_5_minute_candles(tmp_path):
+    r = make(tmp_path, minutes=FILL)
+    start_and_find(r)
+    assert {c[1] for c in r.market.calls} == {"5m", "1m"}  # setups from 5-minute candles, entry and exit on 1 minute
+    assert not any(c[1] == "15m" for c in r.market.calls)
+    from godspeed_crypto_bot.candles import CandleArchive
+
+    archive = CandleArchive(r.cfg.state_dir)
+    five = archive.read("BTC", interval="5m")
+    assert five and all(b.t % CANDLE_MS["5m"] == 0 for b in five)
+    assert archive.read("BTC", interval="15m") == [] and archive.read("BTC", interval="1m") == []
+    [t] = r.rows()
+    assert t["shift_ts"] == at(4, 40) and t["entry_until_ts"] == at(4, 45) + 3_600_000  # 12 five-minute candles
+
+
+def _as_fifteen_minute_setup(r, status):
+    """Make the one row look as the 15-minute rule left it: its shift candle closes 15 minutes after it opened."""
+    r.store.db.execute("UPDATE ict_trades SET entry_until_ts=shift_ts+?, walked_to=shift_ts+? WHERE status=?",
+                       (CANDLE_MS["15m"] + 3_600_000, CANDLE_MS["15m"], status))
+
+
+def test_a_waiting_15_minute_setup_in_the_records_expires_by_its_own_window_without_an_order(tmp_path):
+    late_fill = {at(4, 56): (1006, 1006, 1004, 1005)}  # the price reaches the entry at 04:56, inside the old window
+    r = make(tmp_path, minutes=late_fill)
+    start_and_find(r)
+    assert r.rows()[0]["status"] == "waiting"
+    _as_fifteen_minute_setup(r, "waiting")
+    r.run(4, 57)
+    r.run(5, 30)
+    [t] = r.rows()
+    assert t["status"] == "waiting" and t["entry_px"] is None and t["size"] is None  # still inside its window
+    r.run(6, 0)
+    [t] = r.rows()
+    assert t["status"] == "expired" and t["exit_ts"] == t["shift_ts"] + CANDLE_MS["15m"] + 3_600_000
+    assert t["entry_px"] is None and t["size"] is None and t["entry_ts"] is None
+    assert r.store.db.execute("SELECT COUNT(*) FROM ict_orders").fetchone()[0] == 0
+    assert r.book().money() == 1000.0
+    r.store.close()
+
+
+def test_a_waiting_15_minute_setup_is_still_dropped_when_its_stop_is_reached_first(tmp_path):
+    r = make(tmp_path, minutes={at(4, 56): (998, 999, 997, 998)})
+    start_and_find(r)
+    _as_fifteen_minute_setup(r, "waiting")
+    r.run(4, 57)
+    assert r.rows()[0]["status"] == "cancelled_stop_first"
+    r.store.close()
+
+
+def test_an_open_trade_from_the_15_minute_rule_keeps_its_stop_and_target(tmp_path):
+    r = make(tmp_path, minutes={**FILL, **TARGET})
+    start_and_find(r)
+    r.run(4, 51)
+    assert r.rows()[0]["status"] == "open"
+    _as_fifteen_minute_setup(r, "open")
+    r.run(5, 11)
+    [t] = r.rows()
+    assert t["status"] == "won" and t["exit_ts"] == at(5, 10)
+    assert t["exit_px"] == pytest.approx(t["target"] * 0.9999)
+    r.store.close()
 
 
 def test_the_same_setup_is_never_written_twice(rig):
@@ -705,8 +769,8 @@ def test_the_25_percent_floor_is_checked_after_every_candle_of_a_catch_up(tmp_pa
     r.store.close()
 
 
-def test_a_stretch_the_exchange_no_longer_has_is_walked_over_15_minute_candles_stop_first(tmp_path):
-    bars = {**LONG, 22: (1005, 1006, 997, 1000)}  # the 05:30 15-minute candle reaches the stop (998.5)
+def test_a_stretch_the_exchange_no_longer_has_is_walked_over_5_minute_candles_stop_first(tmp_path):
+    bars = {**LONG, 22: (1005, 1006, 997, 1000)}  # the 05:30 candle reaches the stop (998.5)
     r = make(tmp_path, overrides=bars, n=70, minutes=FILL, cap=120)  # 1-minute candles: only the latest 120
     start_and_find(r)
     r.run(4, 51)

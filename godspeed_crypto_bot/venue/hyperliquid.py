@@ -34,7 +34,7 @@ from .base import AccountState, Candle, Instrument, IntradayCandle, MarketData, 
 
 log = logging.getLogger(__name__)
 DAY_MS = 86_400_000
-INTRADAY_MS = {"1m": 60_000, "15m": 900_000}
+INTRADAY_MS = {"1m": 60_000, "5m": 300_000, "15m": 900_000}
 CANDLE_LIMIT = 5000  # Hyperliquid's candleSnapshot returns at most this many candles for one request
 PERP_PX_DECIMALS = 6
 SPOT_PX_DECIMALS = 8
@@ -156,11 +156,11 @@ class HyperliquidMarketData(MarketData):
         return sorted(out, key=lambda c: c.day)
 
     def intraday_candles(self, inst, interval, start_ms, end_ms):
-        """1-minute or 15-minute candles with open time in [start_ms, end_ms], oldest first (candleSnapshot).
+        """1-, 5- or 15-minute candles with open time in [start_ms, end_ms], oldest first (candleSnapshot).
 
-        Hyperliquid keeps only the latest 5,000 candles of each interval (about 52 days of 15 minutes, 3.5 days of
-        1 minute) and answers at most that many to one request: older candles cannot be had, whatever range is
-        asked, and the result then starts later than ``start_ms``. When a request is full, the range is narrowed
+        Hyperliquid keeps only the latest 5,000 candles of each interval (about 52 days of 15 minutes, 17 days of
+        5 minutes, 3.5 days of 1 minute) and answers at most that many to one request: older candles cannot be
+        had, whatever range is asked, and the result then starts later than ``start_ms``. When a request is full, the range is narrowed
         to what is still missing (whichever end the venue answered with) until fewer than 5,000 come back."""
         step = INTRADAY_MS.get(interval)
         if step is None:
