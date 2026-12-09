@@ -91,6 +91,14 @@ refuses "a much older Godspeed" "is older than" bash "$INSTALL" --godspeed "$WOR
 fake_godspeed "$WORK/no-assistant" "2.0.0"
 rm -f "$WORK/no-assistant/.godspeed/assistant.json"
 refuses "Godspeed without a verified assistant descriptor" "no verified assistant descriptor" bash "$INSTALL" --godspeed "$WORK/no-assistant" --source "$WORK/none"
+# Docker keeps assistant.json and its home inside the named volume. The host folder has the model proxy marker,
+# and must reach the ordinary bad-source refusal instead of being mistaken for a broken native installation.
+mkdir -p "$WORK/docker-godspeed/.godspeed" "$WORK/docker-bin"
+printf '{}\n' > "$WORK/docker-godspeed/.godspeed/model-host.json"
+printf 'services: {}\n' > "$WORK/docker-godspeed/compose.yaml"
+printf '#!/bin/sh\nprintf "2.0.0\\n"\n' > "$WORK/docker-bin/docker"; chmod +x "$WORK/docker-bin/docker"
+refuses "Docker Godspeed without a host assistant descriptor" "There is no source at $WORK/none" \
+  env PATH="$WORK/docker-bin:$PATH" bash "$INSTALL" --godspeed "$WORK/docker-godspeed" --restricted no --source "$WORK/none"
 mkdir -p "$WORK/silent/.godspeed"
 refuses "a Godspeed that does not tell its version" "did not tell its version" bash "$INSTALL" --godspeed "$WORK/silent" --source "$WORK/none"
 refuses "an option it does not know" "Unknown option" bash "$INSTALL" --nonsense

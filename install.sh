@@ -118,18 +118,26 @@ main() {
   [ -n "$have" ] || die "Godspeed Mission Control at $godspeed did not tell its version; start it, then run this line again."
   version_ok "$have" "$MINIMUM_GODSPEED" || die "Godspeed Mission Control $have is older than the $MINIMUM_GODSPEED that $DISPLAY needs; update Godspeed, then run this line again."
   local assistant_descriptor="$godspeed/.godspeed/assistant.json" assistant_home=""
-  [ -r "$assistant_descriptor" ] || die "Godspeed Mission Control at $godspeed has no verified assistant descriptor; repair or update Godspeed, then run this line again."
-  command -v node >/dev/null 2>&1 || die "Node.js is needed to read Godspeed Mission Control's verified assistant; install it, then run this line again."
-  assistant_home="$(node -e 'const fs=require("fs"),d=JSON.parse(fs.readFileSync(process.argv[1],"utf8").replace(/^﻿/,""));if(d.verified!==true||typeof d.home!=="string"||!d.home)process.exit(2);process.stdout.write(d.home)' "$assistant_descriptor" 2>/dev/null)" \
-    || die "Godspeed Mission Control at $godspeed has not verified its assistant; repair or update Godspeed, then run this line again."
-  case "$assistant_home" in
-    /*) ;;
-    *) die "Godspeed Mission Control's verified assistant descriptor has no absolute home folder; repair or update Godspeed, then run this line again." ;;
-  esac
-  case "$assistant_home" in
-    *[!A-Za-z0-9._/@+:=,~\ -]*) die "Godspeed Mission Control's verified assistant home has a path the installer cannot secure; repair Godspeed, then run this line again." ;;
-  esac
-  [ -d "$assistant_home" ] || die "Godspeed Mission Control's verified assistant home is missing; repair or update Godspeed, then run this line again."
+  local assistant_service_write="" assistant_transient_write=""
+  # A one-line Docker install's model helper crosses the container boundary itself. Its assistant home is an
+  # in-container path, so only the host-side .godspeed model state below may be made writable. A native helper
+  # loads Hermes on the host and additionally needs the home named by Godspeed's verified descriptor.
+  if [ ! -r "$godspeed/.godspeed/model-host.json" ] || [ ! -f "$godspeed/compose.yaml" ]; then
+    [ -r "$assistant_descriptor" ] || die "Godspeed Mission Control at $godspeed has no verified assistant descriptor; repair or update Godspeed, then run this line again."
+    command -v node >/dev/null 2>&1 || die "Node.js is needed to read Godspeed Mission Control's verified assistant; install it, then run this line again."
+    assistant_home="$(node -e 'const fs=require("fs"),d=JSON.parse(fs.readFileSync(process.argv[1],"utf8").replace(/^﻿/,""));if(d.verified!==true||typeof d.home!=="string"||!d.home)process.exit(2);process.stdout.write(d.home)' "$assistant_descriptor" 2>/dev/null)" \
+      || die "Godspeed Mission Control at $godspeed has not verified its assistant; repair or update Godspeed, then run this line again."
+    case "$assistant_home" in
+      /*) ;;
+      *) die "Godspeed Mission Control's verified assistant descriptor has no absolute home folder; repair or update Godspeed, then run this line again." ;;
+    esac
+    case "$assistant_home" in
+      *[!A-Za-z0-9._/@+:=,~\ -]*) die "Godspeed Mission Control's verified assistant home has a path the installer cannot secure; repair Godspeed, then run this line again." ;;
+    esac
+    [ -d "$assistant_home" ] || die "Godspeed Mission Control's verified assistant home is missing; repair or update Godspeed, then run this line again."
+    assistant_service_write="ReadWritePaths=\"$assistant_home\""
+    assistant_transient_write="-p ReadWritePaths=\"$assistant_home\""
+  fi
 
   # ---- the country question: asked once, answered by the person (their assistant asks them and passes --restricted)
   local QUESTION="Do you live in the United States or Ontario (Canada), or are you a resident or citizen of a country under international sanctions?"
@@ -245,7 +253,8 @@ main() {
   render() {
     sed -e "s|@NAME@|$NAME|g" -e "s|@DISPLAY@|$DISPLAY|g" -e "s|@CODE@|$CODE|g" \
         -e "s|@STATE@|$STATE|g" -e "s|@PAGE@|$PAGE|g" -e "s|@GODSPEED@|$godspeed|g" \
-        -e "s|@ASSISTANT_HOME@|$assistant_home|g" "$1"
+        -e "s|@ASSISTANT_HOME_READ_WRITE@|$assistant_service_write|g" \
+        -e "s|@ASSISTANT_HOME_TRANSIENT@|$assistant_transient_write|g" "$1"
   }
   local f base ext
   for f in "$CODE"/deploy/templates/*.service "$CODE"/deploy/templates/*.timer; do
