@@ -1,0 +1,181 @@
+"""Point-in-time news collection for the paper-only AI news experiment.
+
+Only the fixed sources in ``SOURCES`` are fetched. An event is inserted once under its source id;
+later feed edits and repeated collection can never replace the first text, timestamps or hash.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import re
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+
+USER_AGENT = "GodspeedCryptoBot/0.4 (+https://github.com/MichaelZelbel/godspeed-crypto-bot)"
+MAX_RESPONSE_BYTES = 2_000_000
+MAX_TEXT_CHARS = 12_000
+
+
+@dataclass(frozen=True)
+class FeedSource:
+    name: str
+    url: str
+    kind: str = "feed"
+
+
+@dataclass(frozen=True)
+class NewsEvent:
+    source: str
+    source_id: str
+    url: str
+    title: str
+    body: str
+    published_at: float | None
+    fetched_at: float
+    content_hash: str
+
+
+SOURCES = (
+    FeedSource("coindesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
+    FeedSource("decrypt", "https://decrypt.co/feed"),
+    FeedSource("sec", "https://www.sec.gov/news/pressreleases.rss"),
+    FeedSource("cftc", "https://www.cftc.gov/PressRoom/PressReleases/rss"),
+    FeedSource("federal-reserve", "https://www.federalreserve.gov/feeds/press_all.xml"),
+    FeedSource("bls", "https://www.bls.gov/feed/bls_latest.rss"),
+    FeedSource("ethereum", "https://blog.ethereum.org/feed.xml"),
+    FeedSource("solana-status", "https://status.solana.com/api/v2/incidents.json", "statuspage"),
+    FeedSource("hyperliquid-status", "https://hyperliquid.statuspage.io/api/v2/incidents.json", "statuspage"),
+)
+
+
+def _text(value) -> str:
+    value = html.unescape(re.sub(r"<[^>]*>", " ", str(value or "")))
+    return re.sub(r"\s+", " ", value).strip()[:MAX_TEXT_CHARS]
+
+
+def _published(value) -> float | None:
+    if not value:
+        return None
+    try:
+        dt = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _first(node, names):
+    wanted = {n.lower() for n in names}
+    for child in list(node):
+        if child.tag.rsplit("}", 1)[-1].lower() in wanted:
+            if child.tag.rsplit("}", 1)[-1].lower() == "link" and child.attrib.get("href"):
+                return child.attrib["href"]
+            return "".join(child.itertext())
+    return ""
+
+
+def _event(source: str, source_id: str, url: str, title: str, body: str, published_at, fetched_at) -> NewsEvent:
+    title, body, url = _text(title), _text(body), str(url or "").strip()[:2_000]
+    source_id = _text(source_id)[:1_000] or hashlib.sha256(
+        f"{url}\0{title}\0{published_at}".encode("utf-8")
+    ).hexdigest()
+    digest = hashlib.sha256(
+        json.dumps([source, source_id, url, title, body, published_at], ensure_ascii=False,
+                   separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return NewsEvent(source, source_id, url, title, body, published_at, fetched_at, digest)
+
+
+def parse_feed(source: FeedSource, payload: bytes, fetched_at: float) -> list[NewsEvent]:
+    root = ET.fromstring(payload)
+    nodes = [n for n in root.iter() if n.tag.rsplit("}", 1)[-1].lower() in ("item", "entry")]
+    out = []
+    for node in nodes:
+        title = _first(node, ("title",))
+        url = _first(node, ("link",))
+        source_id = _first(node, ("guid", "id")) or url
+        published = _first(node, ("pubdate", "published", "updated", "date"))
+        body = _first(node, ("description", "summary", "content", "encoded"))
+        if title or body:
+            out.append(_event(source.name, source_id, url, title, body, _published(published), fetched_at))
+    return out
+
+
+def parse_statuspage(source: FeedSource, payload: bytes, fetched_at: float) -> list[NewsEvent]:
+    doc = json.loads(payload)
+    out = []
+    for incident in doc.get("incidents", []):
+        if not isinstance(incident, dict) or not incident.get("id"):
+            continue
+        updates = incident.get("incident_updates") or []
+        body = " ".join(str(u.get("body", "")) for u in updates if isinstance(u, dict))
+        out.append(_event(source.name, str(incident["id"]), incident.get("shortlink") or "",
+                          incident.get("name") or "", body, _published(incident.get("created_at")), fetched_at))
+    return out
+
+
+def parse(source: FeedSource, payload: bytes, fetched_at: float) -> list[NewsEvent]:
+    if len(payload) > MAX_RESPONSE_BYTES:
+        raise ValueError(f"response is larger than {MAX_RESPONSE_BYTES} bytes")
+    return parse_statuspage(source, payload, fetched_at) if source.kind == "statuspage" else parse_feed(
+        source, payload, fetched_at
+    )
+
+
+def fetch(source: FeedSource, timeout: float = 20.0) -> bytes:
+    request = urllib.request.Request(source.url, headers={"User-Agent": USER_AGENT, "Accept": "application/json, application/xml, text/xml, application/rss+xml"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - the URL is from SOURCES only
+        data = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(data) > MAX_RESPONSE_BYTES:
+        raise ValueError(f"response is larger than {MAX_RESPONSE_BYTES} bytes")
+    return data
+
+
+def archive(store, events: list[NewsEvent]) -> int:
+    inserted = 0
+    with store.tx():
+        for event in events:
+            cur = store.db.execute(
+                "INSERT OR IGNORE INTO news_events(source, source_id, url, title, body, published_at, fetched_at, "
+                "content_hash) VALUES (?,?,?,?,?,?,?,?)",
+                (event.source, event.source_id, event.url, event.title, event.body, event.published_at,
+                 event.fetched_at, event.content_hash),
+            )
+            inserted += cur.rowcount
+    return inserted
+
+
+def collect(store, sources=SOURCES, fetcher=fetch, now=None) -> dict:
+    fetched_at = float(time.time() if now is None else now)
+    result = {"sources": 0, "events": 0, "inserted": 0, "failed": 0}
+    for source in sources:
+        try:
+            events = parse(source, fetcher(source), fetched_at)
+            inserted = archive(store, events)
+            store.db.execute(
+                "INSERT INTO news_fetches(source, fetched_at, ok, status, detail) VALUES (?,?,?,?,?)",
+                (source.name, fetched_at, 1, "ok", json.dumps({"events": len(events), "inserted": inserted})),
+            )
+            result["sources"] += 1
+            result["events"] += len(events)
+            result["inserted"] += inserted
+        except Exception as exc:  # noqa: BLE001 - one bad outside source must not hide the other eight
+            store.db.execute(
+                "INSERT INTO news_fetches(source, fetched_at, ok, status, detail) VALUES (?,?,?,?,?)",
+                (source.name, fetched_at, 0, "failed", f"{type(exc).__name__}: {exc}"[:2_000]),
+            )
+            result["failed"] += 1
+    return result
+
+
+__all__ = ["FeedSource", "NewsEvent", "SOURCES", "archive", "collect", "fetch", "parse"]

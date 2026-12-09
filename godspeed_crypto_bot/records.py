@@ -318,6 +318,26 @@ CREATE TABLE IF NOT EXISTS ict_equity (
     equity REAL NOT NULL,
     PRIMARY KEY (mode, network, day)
 );
+CREATE TABLE IF NOT EXISTS news_events (
+    id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    url TEXT,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    published_at REAL,
+    fetched_at REAL NOT NULL,
+    content_hash TEXT NOT NULL,
+    UNIQUE(source, source_id)
+);
+CREATE TABLE IF NOT EXISTS news_fetches (
+    id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL,
+    fetched_at REAL NOT NULL,
+    ok INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    detail TEXT
+);
 CREATE VIEW IF NOT EXISTS skipped_orders AS
     SELECT id, run_id, ts, mode, network, day, purpose, coin, market, side, size, decision_mid, notional, reason
     FROM orders WHERE status LIKE 'skipped%';
