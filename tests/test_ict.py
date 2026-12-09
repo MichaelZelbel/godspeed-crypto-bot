@@ -221,9 +221,11 @@ def test_previous_day_needs_90_of_96_candles():
 
 
 def test_sweep_and_shift_must_be_on_the_same_new_york_day():
-    # the whole pattern moved so that the sweep is 23:45 the day before and the shift 00:15 on the next day
-    shifted_pattern = shifted(LONG, 96 - 17 - 1)  # sweep index 95 -> 16 + 78
-    bars, _ = build(WED, shifted_pattern, n=120)
+    # sweep at 23:45 on Wednesday, shift candle 01:45 on Thursday (closes 02:00, inside London): it all looks like
+    # a setup except that the sweep is on the day before
+    overrides = {90: (1005, 1007, 1004, 1005), 95: (1003, 1004, 999, 1003), 101: (1003, 1004, 1002, 1003.5),
+                 102: (1003.5, 1007, 1003, 1007), 103: (1007, 1009.5, 1005, 1009)}
+    bars, _ = build(WED, overrides, n=120)
     assert find_setups("BTC", bars, now_of(WED, 120)) == []
 
 
@@ -233,6 +235,9 @@ def test_one_setup_per_sweep():
     bars, _ = build(WED, twice)
     found = find_setups("BTC", bars, now_of(WED))
     assert len(found) == 1 and found[0].sweep_ts == ny_ms(WED) + 16 * INTERVAL_MS
+    # a later sweep and shift candle after the first setup do not make a second setup for the same sweep
+    bars, _ = build(WED, {**shifted({**LONG, 17: (1003, 1007, 998, 1007)}, 10), 29: (1009, 1012, 1008, 1011)})
+    assert len(find_setups("BTC", bars, now_of(WED))) == 1
     # a new sweep after the first shift can make a second setup (a second gap, shift at 08:00 in the New York session)
     second = {
         **LONG,
@@ -515,10 +520,38 @@ def test_walk_short():
     assert out.status == "session_end" and out.r == pytest.approx((s.entry - 1003) / (s.stop - s.entry))
 
 
-def test_every_status_is_covered_above():
-    covered = {"waiting", "open", "won", "lost", "expired", "session_end", "cancelled_target_first",
-               "cancelled_stop_first"}
-    assert covered == set(STATUSES)
+def test_every_status_is_produced_by_the_walk():
+    s = long_setup()
+    fill = candle(s, 0, 1008, 1010, 1004, 1006)
+    cases = {
+        "waiting": [],
+        "open": [fill],
+        "won": [fill, candle(s, 1, 1006, 1017, 1005, 1016)],
+        "lost": [fill, candle(s, 1, 1006, 1008, 998, 999)],
+        "cancelled_target_first": [candle(s, 0, 1010, 1017, 1008, 1015)],
+        "cancelled_stop_first": [candle(s, 0, 997, 998, 996, 997)],
+        "expired": [Bar(s.entry_until_ts, 1008, 1010, 1004, 1006)],
+        "session_end": [fill, Bar(s.session_end_ts, 1010.5, 1012, 1009, 1011)],
+    }
+    produced = {name: walk_trade(s, candles).status for name, candles in cases.items()}
+    assert produced == {name: name for name in cases}
+    assert set(produced.values()) == set(STATUSES)
+
+
+def test_gap_through_the_stop_loses_more_than_one_r():
+    s = long_setup()
+    fill = candle(s, 0, 1008, 1010, 1004, 1006)
+    out = walk_trade(s, [fill, candle(s, 1, 990, 995, 985, 986)])
+    assert out.status == "lost" and out.exit_price == 990
+    assert out.r == pytest.approx((990 - s.entry) / (s.entry - s.stop)) and out.r < -2
+    bars, _ = build(WED, mirrored(LONG))
+    sh = only(find_setups("BTC", bars, now_of(WED)))
+    out = walk_trade(sh, [candle(sh, 0, 1004, 1006, 1002, 1004), candle(sh, 1, 1020, 1025, 1019, 1022)])
+    assert out.status == "lost" and out.exit_price == 1020
+    assert out.r == pytest.approx((sh.entry - 1020) / (sh.stop - sh.entry)) and out.r < -1
+    # an ordinary stop touch is still exactly -1R
+    out = walk_trade(s, [fill, candle(s, 1, 1006, 1008, 998, 999)])
+    assert out.r == -1.0
 
 
 # ---------------------------------------------------------------------------------------------
@@ -561,3 +594,80 @@ def test_setup_is_a_frozen_value():
     with pytest.raises(FrozenInstanceError):
         s.entry = 1.0  # type: ignore[misc]
     assert session_end_ts(WED) == s.session_end_ts
+
+
+# ---------------------------------------------------------------------------------------------
+# Rules pinned by review
+
+
+def test_a_shift_candle_is_judged_once_against_the_earliest_pending_sweep():
+    overrides = {12: (1005, 1007, 1004, 1005), 15: (1003, 1004, 960, 1003), 16: (1003, 1004, 999, 1003),
+                 17: (1003, 1007, 1002, 1007), 18: (1007, 1009.5, 1005, 1009)}
+    bars, _ = build(WED, overrides)
+    setups, rejections = find_setups_with_rejections("BTC", bars, now_of(WED))
+    assert setups == []
+    assert [(r.reason, r.sweep_ts, r.shift_ts) for r in rejections] == [
+        ("stop_too_wide", ny_ms(WED) + 15 * INTERVAL_MS, ny_ms(WED) + 18 * INTERVAL_MS)]
+
+
+def test_no_sweep_variant_also_needs_the_previous_day():
+    for count in (0, 89):
+        bars, _ = build(WED, NO_SWEEP, prev_count=count)
+        assert find_setups("BTC", bars, now_of(WED), "ict-no-sweep") == []
+    bars, _ = build(WED, NO_SWEEP, prev_count=90)
+    assert len(find_setups("BTC", bars, now_of(WED), "ict-no-sweep")) == 1
+
+
+def test_the_swing_look_back_is_32_candles_in_time_not_in_list_positions():
+    def overrides(b):
+        return {34 - b: (1005, 1007, 1004, 1005), 34: (1003, 1004, 999, 1003), 35: (1003, 1007, 1002, 1007),
+                36: (1007, 1009.5, 1005, 1009)}
+
+    bars, _ = build(WED, overrides(32))
+    assert len(find_setups("BTC", bars, now_of(WED))) == 1
+    assert reasons(overrides(33)) == ["no_swing_high"]
+    # missing candles do not stretch the look-back: swing at 2, sweep at 36 (34 back), candles 5 to 28 absent
+    ov = {2: (1005, 1007, 1004, 1005), 36: (1003, 1004, 999, 1003), 37: (1003, 1007, 1002, 1007),
+          38: (1007, 1009.5, 1005, 1009)}
+    bars, midnight = build(WED, ov)
+    gappy = [b for b in bars if not midnight + 5 * INTERVAL_MS <= b.t < midnight + 29 * INTERVAL_MS]
+    assert find_setups("BTC", gappy, now_of(WED)) == []
+
+
+def test_a_swing_confirmed_by_the_sweep_candle_itself_is_used():
+    bars, _ = build(WED, {**LONG, 12: TODAY_BASE, 14: (1005, 1007, 1004, 1005)})  # swing 14, sweep 16 = 14 + 2
+    assert len(find_setups("BTC", bars, now_of(WED))) == 1
+
+
+def test_the_latest_gap_is_used():
+    ov = {10: (1005, 1007, 1004, 1005), 13: (1003, 1004, 999, 1003), 14: (1003, 1005.5, 1003, 1005.5),
+          15: (1005.5, 1006, 1004.5, 1006), 16: (1006, 1007, 1005.5, 1007), 17: (1007, 1009.5, 1006.5, 1009)}
+    bars, _ = build(WED, ov)
+    s = only(find_setups("BTC", bars, now_of(WED)))
+    assert s.fvg == (1006, 1006.5) and s.entry == 1006.25
+
+
+def test_no_sweep_variant_takes_only_the_first_close_above_the_swing():
+    bars, _ = build(WED, {**shifted(NO_SWEEP, -2), 17: (1009, 1010, 1008, 1009.8)})
+    s = only(find_setups("BTC", bars, now_of(WED), "ict-no-sweep"))
+    assert s.shift_ts == ny_ms(WED) + 16 * INTERVAL_MS
+
+
+def test_no_sweep_stop_window_is_the_eight_candles_before_the_shift():
+    bars, _ = build(WED, {**NO_SWEEP, 10: (1005, 1006, 990, 1005)})  # 8 before the shift at 18: inside
+    assert only(find_setups("BTC", bars, now_of(WED), "ict-no-sweep")).stop == pytest.approx(990 * 0.9995)
+    bars, _ = build(WED, {**NO_SWEEP, 9: (1005, 1006, 980, 1005)})  # 9 before: outside
+    assert only(find_setups("BTC", bars, now_of(WED), "ict-no-sweep")).stop == pytest.approx(1001 * 0.9995)
+
+
+@pytest.mark.parametrize("low, ok", [(974.5, False), (975.5, True)])
+def test_stop_too_wide_boundary(low, ok):
+    bars, _ = build(WED, {**LONG, 16: (1003, 1004, low, 1003)})
+    assert (len(find_setups("BTC", bars, now_of(WED))) == 1) == ok
+
+
+@pytest.mark.parametrize("low, ok", [(999.7, False), (999.6, True)])
+def test_stop_too_tight_boundary(low, ok):
+    ov = {**LONG, 16: (1001, 1001.5, low, 1001), 17: (1001, 1007, 1000.5, 1007), 18: (1007, 1009, 1001.8, 1009)}
+    bars, _ = build(WED, ov)
+    assert (len(find_setups("BTC", bars, now_of(WED))) == 1) == ok
