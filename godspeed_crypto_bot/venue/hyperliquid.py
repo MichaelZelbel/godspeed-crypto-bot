@@ -41,6 +41,9 @@ SPOT_PX_DECIMALS = 8
 # The balance modes the bot runs in: one unified USDC balance, or separate spot and perp balances ("manual" /
 # "standard"). Portfolio margin (borrowing against other assets) and the discontinued DEX abstraction are not.
 SUPPORTED_MODES = ("unifiedAccount", "disabled")
+STOP_SLIPPAGE = 0.10  # a triggered stop is a market order; this is the worst price it may fill at, beyond its trigger
+RESTING_KEYS = ("resting", "waitingForTrigger", "waitingForFill")  # how Hyperliquid answers an order that now waits
+GONE_WORDS = ("never placed", "already canceled", "already cancelled", "filled")  # a cancel of what is not there
 
 
 def _ms(day):
@@ -242,6 +245,41 @@ def parse_order_response(resp, requested):
     return OrderResult("error", requested, error=f"unknown status {s}", raw=resp)
 
 
+def parse_stop_response(resp, requested):
+    """One trigger order's outcome: "resting" when it waits for its price, "filled" if it triggered at once."""
+    if not isinstance(resp, dict) or resp.get("status") != "ok":
+        return OrderResult("rejected", requested, error=str(resp), raw=resp)
+    statuses = resp.get("response", {}).get("data", {}).get("statuses", [])
+    if not statuses:
+        return OrderResult("error", requested, error="no order status in response", raw=resp)
+    s = statuses[0]
+    for key in RESTING_KEYS:
+        if isinstance(s, dict) and key in s:
+            oid = s[key].get("oid") if isinstance(s[key], dict) else None
+            return OrderResult("resting", requested, oid=int(oid) if oid is not None else None, raw=resp)
+    if isinstance(s, dict) and "filled" in s:
+        f = s["filled"]
+        return OrderResult("filled", requested, float(f["totalSz"]), float(f["avgPx"]), None, int(f["oid"]), raw=resp)
+    if isinstance(s, dict) and "error" in s:
+        return OrderResult("rejected", requested, error=s["error"], raw=resp)
+    return OrderResult("error", requested, error=f"unknown status {s}", raw=resp)
+
+
+def parse_cancel_response(resp):
+    """"cancelled" when the order was cancelled, "gone" when the exchange no longer had it, else "rejected"."""
+    if not isinstance(resp, dict) or resp.get("status") != "ok":
+        return OrderResult("rejected", 0.0, error=str(resp), raw=resp)
+    statuses = resp.get("response", {}).get("data", {}).get("statuses", [])
+    s = statuses[0] if statuses else None
+    if s == "success":
+        return OrderResult("cancelled", 0.0, raw=resp)
+    if isinstance(s, dict) and "error" in s:
+        if any(w in s["error"].lower() for w in GONE_WORDS):
+            return OrderResult("gone", 0.0, error=s["error"], raw=resp)
+        return OrderResult("rejected", 0.0, error=s["error"], raw=resp)
+    return OrderResult("error", 0.0, error=f"unknown status {s}", raw=resp)
+
+
 class HyperliquidVenue(Venue):
     """The master account, traded by the agent key. Constructed only in live mode (mainnet or testnet)."""
 
@@ -305,7 +343,11 @@ class HyperliquidVenue(Venue):
     def _usdc_index(self):
         return next((int(t["index"]) for t in self.market.spot_meta()["tokens"] if t["name"] == "USDC"), 0)
 
+    def _before_signing(self):
+        """Called before anything is signed. The practice-only venue refuses here unless it is on the practice exchange."""
+
     def place_ioc(self, inst, is_buy, size, limit_px, cloid, reduce_only=False):
+        self._before_signing()
         order_type = {"limit": {"tif": "Ioc"}}
         c = Cloid.from_str(cloid)
         try:
@@ -331,6 +373,7 @@ class HyperliquidVenue(Venue):
         classes.", testnet 2026-10-17), so a carry pair's two legs are two actions, the thinner spot book first.
         orders: [(inst, is_buy, size, limit_px, cloid, reduce_only)]. One result per order, in order.
         """
+        self._before_signing()
         out = [None] * len(orders)
         self.last_batch_actions = []
         for market in ("spot", "perp"):
@@ -371,6 +414,68 @@ class HyperliquidVenue(Venue):
             out.append(res)
         return out
 
+    def place_stop(self, inst, is_buy, size, trigger_px, cloid):
+        """A reduce-only trigger market order, ``tpsl = "sl"``: it rests until the price reaches ``trigger_px``, then
+        closes at market (never worse than STOP_SLIPPAGE beyond the trigger). Reduce-only, so it can only shrink a
+        position, never open or flip one."""
+        self._before_signing()
+        trigger = inst.round_price(trigger_px)
+        worst = inst.round_price(trigger * (1 + STOP_SLIPPAGE if is_buy else 1 - STOP_SLIPPAGE))
+        order_type = {"trigger": {"triggerPx": trigger, "isMarket": True, "tpsl": "sl"}}
+        c = Cloid.from_str(cloid)
+        try:
+            resp = self.exchange.order(inst.name, is_buy, size, worst, order_type, reduce_only=True, cloid=c)
+        except (requests.RequestException, ServerError) as exc:
+            log.warning("stop %s: %s; checking its status by cloid", cloid, exc)
+            try:
+                found = self.find_order(cloid, size)
+            except Exception as again:  # noqa: BLE001 - recorded, not raised
+                return OrderResult("error", size, error=f"{exc}; status unknown: {again}")
+            return found if found is not None and found.status == "resting" else OrderResult(
+                "error", size, error=f"{exc}; the exchange has no such stop")
+        except ClientError as exc:
+            return OrderResult("rejected", size, error=f"{exc.error_code}: {exc.error_message}")
+        return parse_stop_response(resp, size)
+
+    def cancel(self, inst, cloid):
+        self._before_signing()
+        try:
+            resp = self.exchange.cancel_by_cloid(inst.name, Cloid.from_str(cloid))
+        except (requests.RequestException, ServerError) as exc:
+            return OrderResult("error", 0.0, error=str(exc))
+        except ClientError as exc:
+            return OrderResult("rejected", 0.0, error=f"{exc.error_code}: {exc.error_message}")
+        return parse_cancel_response(resp)
+
+    def open_orders(self):
+        """The account's resting orders, as the exchange lists them (trigger orders included)."""
+        return self.market._retry(self.market.info.frontend_open_orders, self.master) or []
+
+    def perp_size(self, coin):
+        """The signed size of the account's perp position in ``coin`` (0 when flat)."""
+        st = self.market._retry(self.market.info.user_state, self.master)
+        for ap in st.get("assetPositions", []):
+            if ap["position"]["coin"] == coin:
+                return float(ap["position"]["szi"])
+        return 0.0
+
+    def find_order(self, cloid, size):
+        """What the exchange knows of the order with this client order id: an OrderResult ("resting", "filled",
+        "partial", "unfilled" for one that ended without filling), or None when it never saw it."""
+        q = self.market._retry(self.market.info.query_order_by_cloid, self.master, Cloid.from_str(cloid))
+        order = (q or {}).get("order") if isinstance(q, dict) else None
+        if not order:
+            return None
+        o = order.get("order", {})
+        state = str(order.get("status", ""))
+        orig, left = float(o.get("origSz", size)), float(o.get("sz", 0.0))
+        filled = max(0.0, orig - left)
+        if state in ("open", "triggered") and filled == 0:
+            return OrderResult("resting", size, oid=o.get("oid"), raw=q)
+        status = "filled" if filled and left == 0 else ("partial" if filled else "unfilled")
+        return OrderResult(status, size, filled, float(o["limitPx"]) if filled and o.get("limitPx") else None, None,
+                           o.get("oid"), error=None if filled else f"the order ended {state or 'unfilled'}", raw=q)
+
     def _status_by_cloid(self, cloid, size, why):
         try:
             q = self.market._retry(self.market.info.query_order_by_cloid, self.master, cloid)
@@ -397,6 +502,7 @@ class HyperliquidVenue(Venue):
 
     def send_usdc_between_balances(self, amount, to_perp):
         """The agentSendAsset action itself; returns Hyperliquid's response as it came."""
+        self._before_signing()
         ts = get_timestamp_ms()
         action = {
             "type": "agentSendAsset",
@@ -412,6 +518,7 @@ class HyperliquidVenue(Venue):
         return self.exchange._post_action(action, sig, ts)
 
     def set_leverage(self, coin, leverage):
+        self._before_signing()
         resp = self.exchange.update_leverage(int(leverage), coin, is_cross=True)
         if not (isinstance(resp, dict) and resp.get("status") == "ok"):
             raise RuntimeError(f"setting {coin} leverage to {leverage}x cross was refused: {resp}")
@@ -504,7 +611,8 @@ class HyperliquidVenue(Venue):
                     flow -= usd + float(d.get("fee", 0) or 0)
         return flow
 
-    def preflight(self):
+    def _account_problems(self):
+        """The balance mode and the approval of this agent: what any trading here needs."""
         problems = []
         mode = self.mode()
         if mode not in SUPPORTED_MODES:
@@ -520,6 +628,10 @@ class HyperliquidVenue(Venue):
                 problems.append(f"agent {self.agent_address} is not approved for {self.master} on {self.market.network}")
         except Exception as exc:  # noqa: BLE001
             problems.append(f"could not list approved agents: {exc}")
+        return problems
+
+    def preflight(self):
+        problems = self._account_problems()
         missing = [k for k in ((c, m) for c in ("BTC", "ETH", "SOL") for m in ("perp", "spot"))
                    if k not in self.market.instruments()]
         if self.allow_missing_spot:  # testnet only (refused on mainnet): a coin without spot is not carried
@@ -529,6 +641,42 @@ class HyperliquidVenue(Venue):
                                     "(allow_missing_spot)" for c in spotless]
         if missing:
             problems.append(f"instruments missing on {self.market.network}: {missing}")
+        return problems
+
+
+class MainnetRefused(RuntimeError):
+    """The ICT book's venue was asked to sign for mainnet."""
+
+
+class PracticeVenue(HyperliquidVenue):
+    """The venue of the ICT book: signs for the practice exchange (testnet) and for nothing else. It cannot be built
+    on mainnet, and every signing call asks again, so a venue whose network or address was changed afterwards
+    still signs nothing for mainnet."""
+
+    def __init__(self, market: HyperliquidMarketData, master_address: str, agent_key: str, exchange=None):
+        self._refuse_unless_practice(market, None)
+        super().__init__(market, master_address, agent_key, exchange=exchange)
+        self._refuse_unless_practice(market, self.exchange)
+
+    @staticmethod
+    def _refuse_unless_practice(market, exchange):
+        if getattr(market, "network", None) != "testnet" or getattr(market, "base_url", None) != API_URLS["testnet"]:
+            raise MainnetRefused("the ICT test trades on the practice exchange only; this venue is not on testnet")
+        if exchange is not None and getattr(exchange, "base_url", None) != API_URLS["testnet"]:
+            raise MainnetRefused("the ICT test trades on the practice exchange only; this exchange is not testnet")
+
+    def _before_signing(self):
+        self._refuse_unless_practice(self.market, self.exchange)
+        if self.is_mainnet:
+            raise MainnetRefused("the ICT test trades on the practice exchange only; this venue signs for mainnet")
+
+    def preflight(self):
+        """What stands between the ICT book and trading here: the account's balance mode, the approval of the key,
+        and Bitcoin and Ether perpetuals."""
+        problems = self._account_problems()
+        missing = [c for c in ("BTC", "ETH") if (c, "perp") not in self.market.instruments()]
+        if missing:
+            problems.append(f"perpetuals missing on {self.market.network}: {missing}")
         return problems
 
 
