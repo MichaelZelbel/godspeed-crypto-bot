@@ -30,10 +30,12 @@ from hyperliquid.utils.signing import get_timestamp_ms, sign_l1_action
 from hyperliquid.utils.types import Cloid
 
 from ..config import API_URLS
-from .base import AccountState, Candle, Instrument, MarketData, OrderResult, Position, Venue
+from .base import AccountState, Candle, Instrument, IntradayCandle, MarketData, OrderResult, Position, Venue
 
 log = logging.getLogger(__name__)
 DAY_MS = 86_400_000
+INTRADAY_MS = {"1m": 60_000, "15m": 900_000}
+CANDLE_LIMIT = 5000  # Hyperliquid's candleSnapshot returns at most this many candles for one request
 PERP_PX_DECIMALS = 6
 SPOT_PX_DECIMALS = 8
 # The balance modes the bot runs in: one unified USDC balance, or separate spot and perp balances ("manual" /
@@ -149,6 +151,34 @@ class HyperliquidMarketData(MarketData):
                 out.append(Candle(d, float(r["o"]), float(r["h"]), float(r["l"]), float(r["c"]), float(r["v"]),
                                   int(r["n"]), int(r["T"]) < now))
         return sorted(out, key=lambda c: c.day)
+
+    def intraday_candles(self, inst, interval, start_ms, end_ms):
+        """1-minute or 15-minute candles with open time in [start_ms, end_ms], oldest first (candleSnapshot).
+
+        One request returns at most 5,000 candles, so a longer range is paged by time: whichever end of the
+        range the venue answers with, the request is narrowed to what is still missing until fewer than 5,000
+        come back (the history has ended) or the range is covered."""
+        step = INTRADAY_MS.get(interval)
+        if step is None:
+            raise ValueError(f"interval must be one of {sorted(INTRADAY_MS)}, not {interval!r}")
+        found = {}
+        lo, hi = int(start_ms), int(end_ms)
+        while lo <= hi:
+            rows = self._retry(self.info.candles_snapshot, inst.name, interval, lo, hi) or []
+            times = [int(r["t"]) for r in rows]
+            for r in rows:
+                t = int(r["t"])
+                if start_ms <= t <= end_ms:
+                    found[t] = IntradayCandle(t, int(r.get("T", t + step - 1)), float(r["o"]), float(r["h"]),
+                                              float(r["l"]), float(r["c"]), float(r.get("v", 0.0)),
+                                              int(r.get("n", 0)))
+            if len(rows) < CANDLE_LIMIT or not times:
+                break
+            if min(times) > lo + step:  # it answered with the latest 5,000: the earlier part is still to fetch
+                hi = min(times) - 1
+            else:  # it answered with the earliest 5,000: the later part is still to fetch
+                lo = max(times) + 1
+        return [found[t] for t in sorted(found)]
 
     def funding_history(self, coin, start_ms, end_ms):
         out, cursor = [], start_ms

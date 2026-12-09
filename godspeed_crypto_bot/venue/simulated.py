@@ -24,6 +24,22 @@ from .base import AccountState, OrderResult, Position, Venue
 FEES = {"perp": 4.5e-4, "spot": 7e-4}
 
 
+def walk_levels(levels, is_buy, size, limit_px):
+    """An immediate-or-cancel order walking the order book's levels (best first) inside its limit price:
+    (size filled, average price), or (0.0, None) when nothing fills. The paper account's fill, and the ICT book's."""
+    left, cost = size, 0.0
+    for px, sz in levels:
+        if (is_buy and px > limit_px) or (not is_buy and px < limit_px):
+            break
+        take = min(left, sz)
+        cost += take * px
+        left -= take
+        if left <= 1e-12:
+            break
+    walked = size - max(left, 0.0)
+    return (walked, cost / walked) if walked > 0 else (0.0, None)
+
+
 class SimulatedVenue(Venue):
     signs = False
 
@@ -100,19 +116,9 @@ class SimulatedVenue(Venue):
                 return 0.0, None
             return size, px
         bids, asks = self.market.l2_book(inst)
-        levels = asks if is_buy else bids
-        left, cost = size, 0.0
-        for px, sz in levels:
-            if (is_buy and px > limit_px) or (not is_buy and px < limit_px):
-                break
-            take = min(left, sz)
-            cost += take * px
-            left -= take
-            if left <= 1e-12:
-                break
-        filled = size - max(left, 0.0)
-        filled = inst.round_size(filled)
-        return (filled, cost / (size - max(left, 0.0))) if filled > 0 else (0.0, None)
+        walked, avg = walk_levels(asks if is_buy else bids, is_buy, size, limit_px)
+        filled = inst.round_size(walked)
+        return (filled, avg) if filled > 0 else (0.0, None)
 
     def place_ioc(self, inst, is_buy, size, limit_px, cloid, reduce_only=False):
         size = abs(size)

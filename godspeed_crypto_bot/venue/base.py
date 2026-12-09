@@ -58,6 +58,22 @@ class Candle:
     closed: bool
 
 
+@dataclass(frozen=True)
+class IntradayCandle:
+    """One candle of an intraday interval ("1m", "15m"). ``t`` is the open time and ``close_t`` the last
+    millisecond of the candle, both in milliseconds since the epoch (UTC). It has the fields ``ict.py`` reads
+    (t, open, high, low, close), so it can be handed to the ICT arithmetic as it is."""
+
+    t: int
+    close_t: int
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float = 0.0
+    trades: int = 0
+
+
 @dataclass
 class Position:
     coin: str
@@ -171,6 +187,12 @@ class MarketData(ABC):
     @abstractmethod
     def funding_history(self, coin: str, start_ms: int, end_ms: int) -> list:
         """[(time_ms, rate)] perp funding settlements; positive means longs pay."""
+
+    def intraday_candles(self, inst: Instrument, interval: str, start_ms: int, end_ms: int) -> list:
+        """Candles of ``interval`` ("1m" or "15m") whose open time lies in [start_ms, end_ms], oldest first, one
+        per open time, as ``IntradayCandle``. The candle still running (its ``close_t`` not yet reached) may be
+        included: whoever reads them decides what counts as closed. Long ranges are the venue's to page."""
+        raise NotImplementedError(f"{type(self).__name__} has no intraday candles")
 
     @abstractmethod
     def mids(self) -> dict:
