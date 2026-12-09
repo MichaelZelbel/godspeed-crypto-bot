@@ -375,11 +375,16 @@ CREATE TABLE IF NOT EXISTS news_book_runs (
     decision_ts REAL NOT NULL,
     previous_cutoff REAL NOT NULL,
     prices TEXT NOT NULL,
-    mix_targets TEXT NOT NULL,
+    trend_targets TEXT NOT NULL,
+    carry_targets TEXT NOT NULL,
+    funding_rates TEXT NOT NULL,
     positive_assets TEXT NOT NULL,
     adverse_assets TEXT NOT NULL,
     score_ids TEXT NOT NULL,
-    created_at REAL NOT NULL
+    status TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    finished_at REAL,
+    error TEXT
 );
 CREATE TABLE IF NOT EXISTS news_book_decisions (
     id INTEGER PRIMARY KEY,
@@ -390,6 +395,7 @@ CREATE TABLE IF NOT EXISTS news_book_decisions (
     before_positions TEXT NOT NULL,
     after_positions TEXT NOT NULL,
     trades TEXT NOT NULL,
+    funding REAL NOT NULL,
     fees REAL NOT NULL,
     slippage REAL NOT NULL,
     equity REAL NOT NULL,
@@ -401,6 +407,7 @@ CREATE TABLE IF NOT EXISTS news_book_equity (
     book TEXT NOT NULL,
     equity REAL NOT NULL,
     drawdown REAL NOT NULL,
+    funding REAL NOT NULL,
     fees REAL NOT NULL,
     slippage REAL NOT NULL,
     PRIMARY KEY (day, book)
