@@ -606,6 +606,8 @@ def _dispatch(args, cfg, store, notifier, rec=None):
         _print(out)
         return 0 if out.get("ok") else 1
     if cmd == "preflight" and args.ict:  # the ICT test's practice-exchange gate alone
+        from . import ict_book
+
         problems = keys.ict_live_problems(cfg, before_confirmation=args.before_confirmation)
         venue_problems = []
         if not problems:

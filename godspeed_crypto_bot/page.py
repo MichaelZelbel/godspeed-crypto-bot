@@ -851,6 +851,8 @@ def ict_open_sentence(t):
 
 def ict_practice_card(p):
     """What the practice exchange recorded, after the real-market numbers, with the one sentence on why they differ."""
+    from . import ict_book
+
     cls = "up" if p["net_usdc"] >= 0 else "down"
     return ('<div class="card"><h3 style="margin-top:0">On the practice exchange</h3><div class="grid">'
             f'<div><b>Trades it recorded</b>{p["trades"]}</div>'
