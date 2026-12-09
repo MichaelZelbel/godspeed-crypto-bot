@@ -448,7 +448,7 @@ def scripted(monkeypatch, plan):
     midnight = ny_ms(WED)
     bars = {c: [ict.Bar(midnight + i * STEP, 100, 101, 99.5, 100) for i in range(96)] for c in ("BTC", "ETH")}
     outcomes, setups = {}, []
-    for k, (coin, a, b, status) in enumerate(plan):
+    for coin, a, b, status in plan:
         shift = midnight + (a * 4 - 2) * STEP
         s = ict.Setup(coin, "long", "ict", None, shift, None, 100.0, 99.0, 102.0, shift + 5 * STEP, ny_ms(WED, 16), None)
         exit_px = 102.0 if status == "won" else 99.0
