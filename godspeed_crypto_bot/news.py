@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
-from .names import NAME, REPOSITORY_URL
+from .names import CONTACT_EMAIL, NAME, REPOSITORY_URL
 
 USER_AGENT = f"{NAME}/0.4 (+{REPOSITORY_URL})"
 MAX_RESPONSE_BYTES = 2_000_000
@@ -29,6 +29,7 @@ class FeedSource:
     name: str
     url: str
     kind: str = "feed"
+    user_agent: str | None = None
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,7 @@ SOURCES = (
     FeedSource("sec", "https://www.sec.gov/news/pressreleases.rss"),
     FeedSource("cftc", "https://www.cftc.gov/PressRoom/PressReleases/rss"),
     FeedSource("federal-reserve", "https://www.federalreserve.gov/feeds/press_all.xml"),
-    FeedSource("bls", "https://www.bls.gov/feed/bls_latest.rss"),
+    FeedSource("bls", "https://www.bls.gov/feed/bls_latest.rss", user_agent=f"GodspeedCryptoBot/1.0 {CONTACT_EMAIL}"),
     FeedSource("ethereum", "https://blog.ethereum.org/feed.xml"),
     FeedSource("solana-status", "https://status.solana.com/api/v2/incidents.json", "statuspage"),
     FeedSource("hyperliquid-status", "https://hyperliquid.statuspage.io/api/v2/incidents.json", "statuspage"),
@@ -100,6 +101,9 @@ def _event(source: str, source_id: str, url: str, title: str, body: str, publish
 
 def parse_feed(source: FeedSource, payload: bytes, fetched_at: float) -> list[NewsEvent]:
     root = ET.fromstring(payload)
+    root_kind = root.tag.rsplit("}", 1)[-1].lower()
+    if root_kind not in ("rss", "rdf", "feed"):
+        raise ValueError(f"{source.name} returned {root_kind or 'an unknown document'}, not RSS or Atom")
     nodes = [n for n in root.iter() if n.tag.rsplit("}", 1)[-1].lower() in ("item", "entry")]
     out = []
     for node in nodes:
@@ -135,7 +139,11 @@ def parse(source: FeedSource, payload: bytes, fetched_at: float) -> list[NewsEve
 
 
 def fetch(source: FeedSource, timeout: float = 20.0) -> bytes:
-    request = urllib.request.Request(source.url, headers={"User-Agent": USER_AGENT, "Accept": "application/json, application/xml, text/xml, application/rss+xml"})
+    request = urllib.request.Request(
+        source.url,
+        headers={"User-Agent": source.user_agent or USER_AGENT,
+                 "Accept": "application/json, application/xml, text/xml, application/rss+xml"},
+    )
     with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - the URL is from SOURCES only
         data = response.read(MAX_RESPONSE_BYTES + 1)
     if len(data) > MAX_RESPONSE_BYTES:
@@ -158,11 +166,13 @@ def archive(store, events: list[NewsEvent]) -> int:
 
 
 def collect(store, sources=SOURCES, fetcher=fetch, now=None) -> dict:
-    fetched_at = float(time.time() if now is None else now)
+    clock = time.time if now is None else now if callable(now) else lambda: now
     result = {"sources": 0, "events": 0, "inserted": 0, "failed": 0}
     for source in sources:
         try:
-            events = parse(source, fetcher(source), fetched_at)
+            payload = fetcher(source)
+            fetched_at = float(clock())  # after this source's response completed, never before the request
+            events = parse(source, payload, fetched_at)
             inserted = archive(store, events)
             store.db.execute(
                 "INSERT INTO news_fetches(source, fetched_at, ok, status, detail) VALUES (?,?,?,?,?)",
@@ -172,9 +182,10 @@ def collect(store, sources=SOURCES, fetcher=fetch, now=None) -> dict:
             result["events"] += len(events)
             result["inserted"] += inserted
         except Exception as exc:  # noqa: BLE001 - one bad outside source must not hide the other eight
+            failed_at = float(clock())
             store.db.execute(
                 "INSERT INTO news_fetches(source, fetched_at, ok, status, detail) VALUES (?,?,?,?,?)",
-                (source.name, fetched_at, 0, "failed", f"{type(exc).__name__}: {exc}"[:2_000]),
+                (source.name, failed_at, 0, "failed", f"{type(exc).__name__}: {exc}"[:2_000]),
             )
             result["failed"] += 1
     return result

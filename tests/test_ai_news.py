@@ -1,4 +1,5 @@
 import json
+import urllib.request
 
 from godspeed_crypto_bot import news, records
 
@@ -60,6 +61,51 @@ def test_one_bad_source_does_not_hide_the_others(tmp_path):
     assert out == {"sources": 1, "events": 1, "inserted": 1, "failed": 1}
     failures = s.db.execute("SELECT * FROM news_fetches WHERE ok=0").fetchall()
     assert len(failures) == 1 and "TimeoutError" in failures[0]["detail"]
+
+
+def test_each_source_is_stamped_after_its_own_response(tmp_path):
+    s = store(tmp_path)
+    sources = (news.FeedSource("first", "https://fixed.test/first"),
+               news.FeedSource("second", "https://fixed.test/second"))
+    ticks = iter((101, 202))
+    out = news.collect(s, sources, lambda _source: RSS, now=lambda: next(ticks))
+    assert out["inserted"] == 2
+    rows = s.db.execute("SELECT source, fetched_at FROM news_events ORDER BY id").fetchall()
+    assert [(r["source"], r["fetched_at"]) for r in rows] == [("first", 101), ("second", 202)]
+
+
+def test_html_is_not_accepted_as_an_empty_feed(tmp_path):
+    s = store(tmp_path)
+    source = news.FeedSource("not-a-feed", "https://fixed.test/page")
+    out = news.collect(s, (source,), lambda _source: b"<html><body>No feed here</body></html>", now=100)
+    assert out["failed"] == 1 and out["sources"] == 0
+    failure = s.db.execute("SELECT detail FROM news_fetches").fetchone()[0]
+    assert "not RSS or Atom" in failure
+
+
+def test_bls_has_a_source_specific_identifying_user_agent(monkeypatch):
+    seen = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self, _limit):
+            return RSS
+
+    def open_(request, timeout):
+        seen.update(url=request.full_url, user_agent=request.get_header("User-agent"), timeout=timeout)
+        return Response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", open_)
+    bls = next(source for source in news.SOURCES if source.name == "bls")
+    assert news.fetch(bls) == RSS
+    assert seen["url"] == bls.url
+    assert seen["user_agent"] != news.USER_AGENT
+    assert news.CONTACT_EMAIL in seen["user_agent"]
 
 
 def test_oversized_and_malformed_payloads_fail_without_events(tmp_path):
