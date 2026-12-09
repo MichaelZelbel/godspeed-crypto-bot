@@ -12,6 +12,7 @@ withdraw: withdrawals are signed by the master key, which never comes near this 
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import shutil
@@ -23,6 +24,7 @@ import eth_account
 
 from . import eligibility, strategy_file
 from .config import ADDRESS, Config
+from .config import load as load_config
 from .names import DISPLAY_NAME, NAME
 
 
@@ -190,3 +192,91 @@ def keygen(cfg: Config, network: str, encrypt=systemd_creds_encrypt, decrypt=sys
     addr_file.write_text(acct.address + chr(10), encoding="utf-8")
     os.chmod(addr_file, 0o644)
     return acct.address
+
+
+# ---- the ICT book's own gate: the practice exchange only, its own key use, its own typed sentence
+
+
+def ict_master(cfg) -> str:
+    """The practice account's address: the ICT setting if it names one, else the main configuration's."""
+    return cfg.ict.master_address or cfg.master_address
+
+
+def ict_view(cfg) -> Config:
+    """The configuration as the practice exchange sees it: live on the ICT book's network. Used to find the key
+    (the existing practice credential of ``keygen --network testnet``) and the account; never to trade the daily book."""
+    return dataclasses.replace(cfg, mode="live", network=cfg.ict.network, master_address=ict_master(cfg))
+
+
+def ict_confirmation_text(cfg: Config, agent_address: str) -> str:
+    """The exact sentence the ICT book's confirmation file must hold: the ICT test, the practice network, the account,
+    the API wallet and the money. The bot never writes this file; only `go-live --ict`, typed by the owner, does."""
+    return (f"I approve practice trading by {DISPLAY_NAME}'s ICT test on {cfg.ict.network} for the account "
+            f"{ict_master(cfg).lower()} with the API wallet {agent_address.lower()}, using at most "
+            f"{cfg.ict.capital_usdc:g} USDC of practice money.\n")
+
+
+def _daily_live_elsewhere(cfg: Config):
+    """The other configuration of the daily book on the practice network (config.testnet.toml next to the main one),
+    if it is set to live there; None when there is none or it is not live."""
+    from . import page  # not at the top: the page imports the ICT book, which imports this module
+
+    other = page.TESTNET_CONFIG
+    try:
+        if not other.exists():
+            return None
+    except OSError:
+        return None
+    try:
+        c = load_config(other)
+    except Exception as exc:  # noqa: BLE001 - what cannot be read cannot be shown to be safe
+        return f"the practice configuration {other} cannot be read ({type(exc).__name__}), so it cannot be shown that the daily book is not trading there"
+    if c.mode == "live" and c.network == cfg.ict.network:
+        return f"the daily book is set to trade live on {cfg.ict.network} in {other}"
+    return None
+
+
+def ict_daily_conflict(cfg: Config):
+    """Why the ICT book may not trade live: the daily book is live on the same network (both would share the
+    account's BTC and ETH positions). None when it is not."""
+    if cfg.mode == "live" and cfg.network == cfg.ict.network:
+        return (f"the daily book is live on {cfg.ict.network}, and both would trade the same account's Bitcoin and "
+                "Ether positions; run the ICT test on practice money only while the daily book is not live on that network")
+    other = _daily_live_elsewhere(cfg)
+    if other:
+        return (f"{other}, and both would trade the same account's Bitcoin and Ether positions; run the ICT test on "
+                "practice money only while the daily book is not live on that network")
+    return None
+
+
+def ict_live_problems(cfg: Config, before_confirmation=False):
+    """Everything standing between this configuration and the ICT book placing orders on the practice exchange.
+    Empty means allowed. Mainnet is never allowed, here or in config.Ict.validate, and the venue refuses it too."""
+    problems = []
+    if cfg.ict.mode != "live":
+        problems.append(f"[ict] mode is {cfg.ict.mode!r}, not 'live'")
+    if cfg.ict.network != "testnet":
+        problems.append("the ICT test never trades real money; its network must be testnet")
+        return problems
+    master = ict_master(cfg)
+    if not ADDRESS.match(master or ""):
+        problems.append("the practice account's address is not set (master_address, or [ict] master_address)")
+    conflict = ict_daily_conflict(cfg)
+    if conflict:
+        problems.append(conflict)
+    problems.extend(eligibility.problems(cfg))
+    agent = None
+    try:
+        agent = eth_account.Account.from_key(load_agent_key(ict_view(cfg))).address
+    except LiveNotAllowed as exc:
+        problems.extend(exc.problems)
+    if before_confirmation:
+        return problems
+    confirm = Path(cfg.ict_confirm_file)
+    if not confirm.is_file():
+        problems.append(f"confirmation file {confirm} does not exist (only the owner's own typed approval creates it)")
+    elif agent and ADDRESS.match(master or ""):
+        if confirm.read_text(encoding="utf-8").replace(chr(13) + chr(10), chr(10)) != ict_confirmation_text(cfg, agent):
+            problems.append(f"confirmation file {confirm} does not match this account, key and money (only "
+                            f"`{NAME} go-live --ict`, typed by the owner, writes it)")
+    return problems

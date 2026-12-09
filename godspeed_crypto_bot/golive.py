@@ -15,7 +15,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import configure, eligibility, godspeed, keys, strategy_file
+from . import config, configure, eligibility, godspeed, keys, strategy_file
 from .config import ADDRESS
 from .names import DISPLAY_NAME, NAME
 
@@ -27,8 +27,82 @@ class NotDone(Exception):
 
 
 def _preflight(run, cfg, config_path, *args):
-    code, out, err = run([WRAPPER, "--config", str(config_path), "--mode", "live", "preflight", *args], timeout=300)
+    mode = [] if "--ict" in args else ["--mode", "live"]  # the ICT book's check does not depend on the daily mode
+    code, out, err = run([WRAPPER, "--config", str(config_path), *mode, "preflight", *args], timeout=300)
     return code, (out or "") + (err or "")
+
+
+def go_live_ict(cfg, config_path, stdin=None, stdout=None, ask=input, run=godspeed.sh, say=print) -> str:
+    """The ICT book's own go-live: the same typed sentence and the same care, for play money on the practice exchange.
+    Writes only ICT-LIVE-CONFIRMED.<network>; the daily book's confirmation, settings and mode are never touched.
+    Returns the sentence typed. Raises NotDone with the reason otherwise."""
+    stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
+    if not (stdin.isatty() and stdout.isatty()):
+        raise NotDone("go-live must be run by you, typing in a terminal. It reads your own typed confirmation, "
+                      "so it refuses input that is not a terminal, and nothing was changed.")
+    if cfg.ict.mode != "live":
+        raise NotDone(f"The ICT test is not set to trade on the practice exchange (run: {NAME} ict enable --mode live "
+                      "--network testnet), so there is nothing to confirm.")
+    if cfg.ict.network != "testnet":
+        raise NotDone(config.ICT_MAINNET_REFUSAL)
+    master = keys.ict_master(cfg)
+    if not ADDRESS.match(master or ""):
+        raise NotDone("The practice account's address is not set: it is your Hyperliquid account address "
+                      f"(run: {NAME} configure --master <address>, or {NAME} ict enable --master <address>).")
+    conflict = keys.ict_daily_conflict(cfg)
+    if conflict:
+        raise NotDone(f"The ICT test may not trade on the practice exchange now: {conflict}.")
+    problems = eligibility.problems(cfg)
+    if problems:
+        raise NotDone(problems[0])
+    agent_file = keys.address_path(cfg, cfg.ict.network)
+    if not agent_file.is_file():
+        raise NotDone(f"There is no key for {cfg.ict.network} yet (run: {NAME} keygen --network {cfg.ict.network}, "
+                      "approve its address on Hyperliquid's practice site, then run go-live --ict again).")
+    agent = agent_file.read_text(encoding="utf-8").strip()
+    sentence = keys.ict_confirmation_text(cfg, agent).strip()
+    confirm = Path(cfg.ict_confirm_file)
+    if confirm.is_file() and confirm.read_text(encoding="utf-8").strip() == sentence:
+        raise NotDone("The ICT test is already confirmed for the practice exchange with this account, key and money.")
+    code, said = _preflight(run, cfg, config_path, "--ict", "--before-confirmation")
+    if code != 0:
+        raise NotDone("The bot's own check is not clean yet, so nothing was changed:" + chr(10) + said.strip())
+    say("To let the ICT test trade play money on the practice exchange, type this whole sentence, exactly as it is, "
+        "and press Enter:")
+    say("")
+    say(sentence)
+    say("")
+    typed = ask("> ")
+    if typed.rstrip(chr(13) + chr(10)) != sentence:
+        raise NotDone("That is not the same sentence, so nothing was changed.")
+    confirm.parent.mkdir(parents=True, exist_ok=True)
+    before = confirm.read_text(encoding="utf-8") if confirm.is_file() else None
+    tmp = confirm.with_name(confirm.name + f".{os.getpid()}.tmp")
+    tmp.write_text(sentence + chr(10), encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, confirm)
+    code, said = _preflight(run, cfg, config_path, "--ict")
+    if code != 0:
+        if before is None:
+            confirm.unlink(missing_ok=True)
+        else:
+            confirm.write_text(before, encoding="utf-8")
+        raise NotDone("The bot's final check failed, so the confirmation was taken back and nothing may trade:"
+                      + chr(10) + said.strip())
+    return sentence
+
+
+def ict_offer(cfg):
+    """A sentence offering the ICT book's go-live when it is set to live on the practice exchange and not yet confirmed
+    (None otherwise). Printed after the daily go-live and by ``ict enable``."""
+    if cfg.ict.mode != "live" or cfg.ict.network != "testnet":
+        return None
+    agent_file = keys.address_path(cfg, cfg.ict.network)
+    if agent_file.is_file() and cfg.ict_confirm_file.is_file() and cfg.ict_confirm_file.read_text(
+            encoding="utf-8").strip() == keys.ict_confirmation_text(cfg, agent_file.read_text(encoding="utf-8").strip()).strip():
+        return None
+    return (f"The ICT test is set to trade play money on the {cfg.ict.network} practice exchange and is not "
+            f"confirmed yet. To confirm it, with its own sentence, run {NAME} go-live --ict in your own terminal.")
 
 
 def go_live(cfg, config_path, stdin=None, stdout=None, ask=input, run=godspeed.sh, say=print) -> str:

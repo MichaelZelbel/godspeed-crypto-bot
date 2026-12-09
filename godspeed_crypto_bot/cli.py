@@ -233,7 +233,11 @@ def _flatten_ict(cfg, store, reason):
         return {"closed": 0, "error": f"{type(exc).__name__}: {exc}"}
     if closed:
         print(f"The ICT test's {closed} open trade(s) were closed too.", file=sys.stderr)
-    return {"closed": closed}
+    left = ict_book.still_open(cfg, store)  # a close the practice exchange did not take leaves the trade open
+    if left:
+        print(f"The ICT test still has {left} open trade(s) the practice exchange did not close; run "
+              f"`{names.NAME} ict close` to try again.", file=sys.stderr)
+    return {"closed": closed, "still_open": left}
 
 
 def _ict_switch(args, path, run=godspeed.sh):
@@ -258,11 +262,16 @@ def _ict_switch(args, path, run=godspeed.sh):
               "section stay as they are; "
               f"{names.NAME} ict enable starts it again.")
         return 0
+    master = getattr(args, "ict_master", None)
     wanted = config.Ict(enabled=True, mode=args.ict_mode or now.ict.mode, network=args.ict_network or now.ict.network,
-                        capital_usdc=args.ict_capital if args.ict_capital is not None else now.ict.capital_usdc)
+                        capital_usdc=args.ict_capital if args.ict_capital is not None else now.ict.capital_usdc,
+                        master_address=master if master is not None else now.ict.master_address)
     wanted.validate()  # one plain sentence if it is refused, and nothing is written
-    for key, value in (("mode", wanted.mode), ("network", wanted.network), ("capital_usdc", wanted.capital_usdc),
-                       ("enabled", True)):
+    settings = [("mode", wanted.mode), ("network", wanted.network), ("capital_usdc", wanted.capital_usdc),
+                ("enabled", True)]
+    if master is not None:
+        settings.append(("master_address", master))
+    for key, value in settings:
         configure.set_value(path, key, value, table="ict")
     state = config.load(path).state_path
     after_halt = state.joinpath("ICT-HALT").exists()
@@ -274,6 +283,7 @@ def _ict_switch(args, path, run=godspeed.sh):
         print(f"{names.NAME}: the ICT test is switched on in the settings, but its timer would not start "
               f"({(err or '').strip()[:160]}); see: systemctl status {unit}", file=sys.stderr)
         return 1
+    where = (f"on the {wanted.network} practice exchange, with orders there" if wanted.mode == "live" else "on paper")
     if after_halt:
         said = ("It had stopped after losing a quarter of its play money. It now starts again from a new starting "
                 "point, written down at its next run: "
@@ -282,9 +292,12 @@ def _ict_switch(args, path, run=godspeed.sh):
     else:
         said = (f"It starts with {wanted.capital_usdc:g} USDC of play money (a test that has already traded keeps "
                 "the money it has).")
-    print(f"The ICT test is on. {said} It trades on paper, once a minute, on Bitcoin and Ether, and never touches "
+    print(f"The ICT test is on. {said} It trades {where}, once a minute, on Bitcoin and Ether, and never touches "
           f"your daily strategy. Its results show on the page under \"ICT test\" and in the weekly report. Switch it "
           f"off any time with: {names.NAME} ict disable")
+    offer = golive.ict_offer(config.load(path))
+    if offer:
+        print(offer + " Until then it places no order.")
     return 0
 
 
@@ -304,10 +317,13 @@ def main(argv=None):
     p = sub.add_parser("ict", help="the ICT test, a second book that trades the ICT setup on paper: run (once a minute, "
                                    "by its timer), enable and disable (root), close (its open trades)")
     p.add_argument("action", choices=("run", "enable", "disable", "close"))
-    p.add_argument("--mode", dest="ict_mode", choices=config.ICT_MODES, help="enable: paper (the only one for now)")
+    p.add_argument("--mode", dest="ict_mode", choices=config.ICT_MODES,
+                   help="enable: paper, or live (orders on the practice exchange, never real money)")
     p.add_argument("--network", dest="ict_network", choices=config.NETWORKS,
                    help="enable: where its orders go when it trades for real (never mainnet)")
     p.add_argument("--capital", dest="ict_capital", type=float, help="enable: its starting play money, in USDC")
+    p.add_argument("--master", dest="ict_master",
+                   help="enable: the practice account's address, if it is not the configuration's master_address")
     sub.add_parser("test-alert", help="queue one test message for your Godspeed's Telegram, to check that it arrives")
     p = sub.add_parser("uninstall", help=f"root: remove {names.DISPLAY_NAME} from this server (keeps records and settings unless --purge)")
     p.add_argument("--purge", action="store_true", help="also remove the records, settings and the encrypted key")
@@ -327,7 +343,10 @@ def main(argv=None):
     p = sub.add_parser("preflight", help="everything that stands between this configuration and trading")
     p.add_argument("--before-confirmation", action="store_true",
                    help="leave out only the confirmation file (what go-live checks first); never used by trading")
-    sub.add_parser("go-live", help="you: type the confirmation sentence that switches on real money")
+    p.add_argument("--ict", action="store_true", help="check the ICT test's practice-exchange gate only")
+    p = sub.add_parser("go-live", help="you: type the confirmation sentence that switches on real money")
+    p.add_argument("--ict", action="store_true",
+                   help="instead: type the ICT test's own sentence for play money on the practice exchange")
     p = sub.add_parser("configure", help="root: set the account address, the most the bot may use, the strategy")
     p.add_argument("--master", help="your Hyperliquid account address (the wallet address is the account)")
     p.add_argument("--cap", type=float, help="the most the bot may use, in USDC (live has no default)")
@@ -378,6 +397,16 @@ def main(argv=None):
                           config.config_path(args.config))
         if args.command == "go-live":
             cfg = config.load(args.config, mode=args.mode, network=args.network, state_dir=args.state_dir)
+            if args.ict:
+                try:
+                    golive.go_live_ict(cfg, config.config_path(args.config))
+                except golive.NotDone as exc:
+                    print(f"{names.NAME}: {exc}", file=sys.stderr)
+                    return 1
+                print(f"Done. The ICT test may now place orders on the {cfg.ict.network} practice exchange, from its "
+                      f"next run, with at most {cfg.ict.capital_usdc:g} USDC of practice money. Stop it any time with: "
+                      f"{names.NAME} halt, or {names.NAME} ict disable")
+                return 0
             try:
                 golive.go_live(cfg, config.config_path(args.config))
             except golive.NotDone as exc:
@@ -386,6 +415,9 @@ def main(argv=None):
             print(f"Done. {cfg.network} is live: from the next daily run (00:02 UTC) real orders are placed, "
                   f"never more than {cfg.capital_cap_usdc:g} USDC of yours. Stop it any time with: "
                   f"{names.NAME} halt")
+            offer = golive.ict_offer(cfg)
+            if offer:
+                print(offer)
             return 0
         if args.command == "backtest":  # public data only: no records, no venue, no key
             cfg = config.load(args.config, mode=args.mode, network=args.network, state_dir=args.state_dir)
@@ -498,7 +530,13 @@ def _dispatch(args, cfg, store, notifier, rec=None):
     if cmd == "ict":  # args.action is "run" here; enable and disable are handled before the records are opened
         from . import ict_book
 
-        out = ict_book.run_once(cfg, store)
+        try:
+            out = ict_book.run_once(cfg, store)
+        except keys.LiveNotAllowed as exc:  # nothing was signed; systemd must not retry
+            rec["outcome"] = {"status": "refused", "problems": exc.problems}
+            print(f"{names.NAME}: the ICT test may not trade on the practice exchange: " + "; ".join(exc.problems),
+                  file=sys.stderr)
+            return EXIT_CONFIG
         rec["outcome"] = out
         _print(out)
         return 0
@@ -567,6 +605,18 @@ def _dispatch(args, cfg, store, notifier, rec=None):
         rec["outcome"] = out
         _print(out)
         return 0 if out.get("ok") else 1
+    if cmd == "preflight" and args.ict:  # the ICT test's practice-exchange gate alone
+        problems = keys.ict_live_problems(cfg, before_confirmation=args.before_confirmation)
+        venue_problems = []
+        if not problems:
+            try:
+                venue_problems = ict_book.practice_venue(cfg, before_confirmation=args.before_confirmation).preflight()
+            except keys.LiveNotAllowed as exc:
+                venue_problems = exc.problems
+        out = {"ict": {"mode": cfg.ict.mode, "network": cfg.ict.network}, "ready": not (problems or venue_problems),
+               "problems": problems + venue_problems}
+        _print(out)
+        return 0 if out["ready"] else 1
     if cmd == "preflight":
         problems = keys.live_problems(cfg, before_confirmation=args.before_confirmation) if cfg.mode == "live" else []
         venue_problems, venue = [], None
@@ -579,6 +629,10 @@ def _dispatch(args, cfg, store, notifier, rec=None):
                 venue_problems = exc.problems
         out = {"mode": cfg.mode, "network": cfg.network, "ready": not (problems or venue_problems),
                "problems": problems + venue_problems}
+        if cfg.ict.mode == "live":  # what stands between the ICT test and trading; it does not change the exit code
+            ict_problems = keys.ict_live_problems(cfg)
+            out["ict"] = {"mode": "live", "network": cfg.ict.network, "ready": not ict_problems,
+                          "problems": ict_problems}
         if not problems and getattr(venue, "preflight_notes", None):
             out["notes"] = venue.preflight_notes
         _print(out)
