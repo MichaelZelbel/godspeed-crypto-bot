@@ -338,6 +338,28 @@ CREATE TABLE IF NOT EXISTS news_fetches (
     status TEXT NOT NULL,
     detail TEXT
 );
+CREATE TABLE IF NOT EXISTS news_scores (
+    id INTEGER PRIMARY KEY,
+    event_id INTEGER NOT NULL REFERENCES news_events(id),
+    scored_at REAL NOT NULL,
+    prompt_version TEXT NOT NULL,
+    prompt_hash TEXT NOT NULL,
+    helper_path TEXT NOT NULL,
+    helper_hash TEXT,
+    raw_hash TEXT,
+    model_route TEXT,
+    status TEXT NOT NULL,
+    detail TEXT,
+    asset TEXT,
+    event_type TEXT,
+    direction TEXT,
+    novelty REAL,
+    certainty REAL,
+    horizon TEXT,
+    confidence REAL,
+    source_quality REAL,
+    UNIQUE(event_id)
+);
 CREATE VIEW IF NOT EXISTS skipped_orders AS
     SELECT id, run_id, ts, mode, network, day, purpose, coin, market, side, size, decision_mid, notional, reason
     FROM orders WHERE status LIKE 'skipped%';
