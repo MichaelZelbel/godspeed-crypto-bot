@@ -207,6 +207,8 @@ def _swing_level(v: list, upto: int):
     index ``upto``, looking back at most 32 candles. v rows are (t, open, high, low, close)."""
     lowest = max(2, upto - SWING_LOOKBACK)
     for j in range(upto - 2, lowest - 1, -1):
+        if v[upto][0] - v[j][0] > SWING_LOOKBACK * INTERVAL_MS:
+            break
         if v[j + 2][0] - v[j - 2][0] != 4 * INTERVAL_MS:
             continue
         h = v[j][2]
@@ -284,6 +286,8 @@ def _scan(coin, bars, side, variant):
             level_w = _swing_level(v, k - 1)
             if level_w is None or not (v[k][4] > level_w >= v[k - 1][4]):
                 continue
+            if _levels(summary, days[k]) is None:
+                continue
             evaluate(None, k)
         return setups, rejections
 
@@ -309,9 +313,9 @@ def _scan(coin, bars, side, variant):
                 continue
             if v[k][4] > swing_w:
                 done.add(s)
-                if evaluate(s, k) is not None:
-                    last_shift = k
-                    break
+                evaluate(s, k)  # a shift candle is judged once, against the earliest pending sweep
+                last_shift = k
+                break
             elif k == s + SHIFT_WINDOW:
                 done.add(s)
                 reject(s, None, "no_shift")
@@ -389,7 +393,8 @@ def walk_trade(setup: Setup, candles) -> TradeOutcome:
         if c.t >= setup.session_end_ts:
             return TradeOutcome("session_end", entry_ts, setup.entry, c.t, c.open, r_of(c.open))
         if reaches_stop(c):
-            return TradeOutcome("lost", entry_ts, setup.entry, c.t, setup.stop, -1.0)
+            exit_price = min(c.open, setup.stop) if long else max(c.open, setup.stop)
+            return TradeOutcome("lost", entry_ts, setup.entry, c.t, exit_price, r_of(exit_price))
         if reaches_target(c):
             return TradeOutcome("won", entry_ts, setup.entry, c.t, setup.target, TARGET_R)
     if entry_ts is None:
