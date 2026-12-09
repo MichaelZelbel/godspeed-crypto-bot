@@ -226,6 +226,16 @@ class Venue(ABC):
     def place_ioc(self, inst: Instrument, is_buy: bool, size: float, limit_px: float, cloid: str,
                   reduce_only: bool = False) -> OrderResult: ...
 
+    def place_stop(self, inst: Instrument, is_buy: bool, size: float, trigger_px: float, cloid: str) -> OrderResult:
+        """A reduce-only stop that rests until the price reaches ``trigger_px`` and then closes at market
+        (status "resting" when it rests). Only a venue that signs for an exchange has one."""
+        raise NotImplementedError(f"{type(self).__name__} places no stop orders")
+
+    def cancel(self, inst: Instrument, cloid: str) -> OrderResult:
+        """Cancel the resting order with this client order id: status "cancelled", or "gone" when the exchange no
+        longer had it (it was filled or cancelled already)."""
+        raise NotImplementedError(f"{type(self).__name__} cancels no orders")
+
     @abstractmethod
     def transfer_usdc(self, amount: float, to_perp: bool) -> bool: ...
 

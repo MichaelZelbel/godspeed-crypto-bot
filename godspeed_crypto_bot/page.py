@@ -849,6 +849,34 @@ def ict_open_sentence(t):
             f"{price(t['target'])}, {qty(t['size'])} {t['coin']}.")
 
 
+def ict_practice_card(p):
+    """What the practice exchange recorded, after the real-market numbers, with the one sentence on why they differ."""
+    from . import ict_book
+
+    cls = "up" if p["net_usdc"] >= 0 else "down"
+    return ('<div class="card"><h3 style="margin-top:0">On the practice exchange</h3><div class="grid">'
+            f'<div><b>Trades it recorded</b>{p["trades"]}</div>'
+            f'<div><b>Net result after fees and funding</b><span class="{cls}">{_esc(usd(p["net_usdc"], sign=True))}</span></div>'
+            f'<div><b>Fees</b>{_esc(usd(p["fees_usdc"]))}</div>'
+            f'<div><b>Funding</b>{_esc(usd(p["funding_usdc"], sign=True))}</div>'
+            f'<div><b>Entries it did not fill</b>{p["not_entered"]}</div></div>'
+            f'<p class="small muted" style="margin-top:10px">{_esc(ict_book.DRIFT_SENTENCE)}</p></div>')
+
+
+def ict_practice_open(r):
+    if r["practice_entry_px"] is None:
+        return "no fill recorded"
+    stop = {"resting": f"safety stop resting at {price(r['stop_px'])}", "failed": "no safety stop (it could not be placed)",
+            "gone": "its safety stop is gone"}.get(r["stop_state"], "no safety stop yet")
+    return f"bought at {price(r['practice_entry_px'])}, {stop}" if r["side"] == "long" else         f"sold at {price(r['practice_entry_px'])}, {stop}"
+
+
+def ict_practice_result(r):
+    if r["practice_pnl_usdc"] is not None:
+        return usd(r["practice_pnl_usdc"], sign=True)
+    return "waiting for the exchange's records" if r["practice_entry_size"] else "not on the exchange"
+
+
 def ict_section(v, cfg, main=None):
     """The page's section "ICT test", from ``ict_book.view``; v is None when it has no records yet."""
     from . import ict_book
@@ -883,10 +911,15 @@ def ict_section(v, cfg, main=None):
         out.append(f'<p class="small muted">The plain question, whether the average result after costs is above zero, '
                    f'is asked from {ict_book.MIN_TRADES_FOR_VERDICT} closed trades; so far {t["trades"]}.</p>')
     out.append(f'<p class="small">{_esc(_ict_daily_result(v, main))}</p>')
+    live = cfg.ict.mode == "live"
+    if live:
+        out.append(ict_practice_card(v["practice"]))
     if v["open"]:
         out.append("<h3>Open trades</h3>")
         out += [f'<div class="card"><p>{_esc(ict_open_sentence(r))}</p><div class="grid">'
-                f'<div><b>Opened</b>{_esc(when(r["entry_ts"] / 1000))}</div></div></div>' for r in v["open"]]
+                f'<div><b>Opened</b>{_esc(when(r["entry_ts"] / 1000))}</div>'
+                + (f'<div><b>On the practice exchange</b>{_esc(ict_practice_open(r))}</div>' if live else "")
+                + '</div></div>' for r in v["open"]]
     if v["waiting"]:
         out.append(f'<p class="small muted">{len(v["waiting"])} setup(s) waiting for their entry price.</p>')
     closed = list(reversed(v["closed"]))[:20]
@@ -895,10 +928,12 @@ def ict_section(v, cfg, main=None):
             f'<tr><td>{_esc(when(r["exit_ts"] / 1000))}</td><td>{_esc(_side_words(r))}</td>'
             f'<td>{_esc(price(r["entry_px"]))} to {_esc(price(r["exit_px"]))}</td><td>{_esc(_r(r["r_result"]))}</td>'
             f'<td class="{"up" if r["pnl_usdc"] >= 0 else "down"}">{_esc(usd(r["pnl_usdc"], sign=True))}</td>'
-            f'<td>{_esc(ict_book.STATUS_WORDS.get(r["status"], r["status"]))}</td></tr>' for r in closed)
+            + (f'<td>{_esc(ict_practice_result(r))}</td>' if live else "")
+            + f'<td>{_esc(ict_book.STATUS_WORDS.get(r["status"], r["status"]))}</td></tr>' for r in closed)
         out.append(f"<h3>Its last {len(closed)} closed trades, newest first</h3>"
                    '<div class="card"><table><thead><tr><th>Closed</th><th>Trade</th><th>Price</th><th>Result</th>'
-                   f'<th>USDC</th><th>How it ended</th></tr></thead><tbody>{rows}</tbody></table></div>')
+                   f'<th>USDC</th>{"<th>Practice exchange</th>" if live else ""}<th>How it ended</th></tr></thead>'
+                   f'<tbody>{rows}</tbody></table></div>')
     else:
         out.append('<p class="muted">No closed trades yet.</p>')
     return "".join(out)

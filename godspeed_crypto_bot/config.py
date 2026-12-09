@@ -49,9 +49,10 @@ class Guard:
 
 
 ICT_MODES = ("paper", "live")
-ICT_LIVE_AVAILABLE = False  # ticket 04 turns this on: until then the ICT book trades on paper only
+ICT_LIVE_AVAILABLE = True  # "live" for the ICT book means the practice exchange (testnet), never real money
 ICT_MAINNET_REFUSAL = "Real money for the ICT test is not offered in this version."
-ICT_LIVE_REFUSAL = "The ICT test trades on paper only in this version; practice-exchange orders come in a later one."
+ICT_LIVE_REFUSAL = "The ICT test cannot trade live in this version."
+ICT_CONFIRM_NAME = "ICT-LIVE-CONFIRMED"  # the ICT book's own confirmation file is ICT-LIVE-CONFIRMED.<network>
 
 
 @dataclass
@@ -63,6 +64,7 @@ class Ict:
     mode: str = "paper"
     network: str = "testnet"
     capital_usdc: float = 1000.0
+    master_address: str = ""  # the practice account's address; empty means the main configuration's master_address
 
     def validate(self):
         if not isinstance(self.enabled, bool):
@@ -78,6 +80,8 @@ class Ict:
         if (not isinstance(self.capital_usdc, (int, float)) or isinstance(self.capital_usdc, bool)
                 or not math.isfinite(self.capital_usdc) or not self.capital_usdc > 0):
             raise ValueError("ict.capital_usdc must be a positive number")
+        if not isinstance(self.master_address, str) or (self.master_address and not ADDRESS.match(self.master_address)):
+            raise ValueError("ict.master_address must be a 0x-prefixed 40-hex-digit address")
         return self
 
 
@@ -125,6 +129,11 @@ class Config:
     def confirm_file(self):
         """LIVE-CONFIRMED.<network>: a testnet confirmation can never sit where the mainnet one is read."""
         return Path(self.confirm_dir) / f"{CONFIRM_NAME}.{self.network}"
+
+    @property
+    def ict_confirm_file(self):
+        """ICT-LIVE-CONFIRMED.<network>: the ICT book's own confirmation, never the file the daily book reads."""
+        return Path(self.confirm_dir) / f"{ICT_CONFIRM_NAME}.{self.ict.network}"
 
     @property
     def state_path(self):

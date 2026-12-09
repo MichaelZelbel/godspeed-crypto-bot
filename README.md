@@ -132,8 +132,10 @@ the middle of that gap, puts the stop just past the extreme of the move and the 
 and closes whatever is still open at 16:00 New York time. Every minute it reads the 15-minute and 1-minute candles
 and the order book from Hyperliquid's real market (always the real one, whatever network your daily book uses).
 
-It is a test with practice money: **paper only in this version**. Each fill is simulated against the real order
-book, with Hyperliquid's taker fee, so the results already include what trading would have cost. It has its own
+It is a test with practice money. On paper (the default) each fill is simulated against the real order book, with
+Hyperliquid's taker fee, so the results already include what trading would have cost. It can also trade the same setup
+on Hyperliquid's practice exchange (testnet), where its orders, fills and stops are real exchange events with play
+USDC (see "On the practice exchange" below). Real money for it is not offered. It has its own
 starting money (1,000 USDC unless you say otherwise), risks 1% of it on each trade, takes at most two trades per coin
 a day and stops for the day after losing 2%. It halts itself, closes its trades and tells you once if it falls 25%
 below its starting money, and tells you once if it fails 15 times in a row. Nothing else it does sends a message.
@@ -149,9 +151,43 @@ was). As root:
     godspeed-crypto-bot ict enable [--capital USDC]     # starts its timer: once a minute
     godspeed-crypto-bot ict disable                     # closes its open trades, stops the timer; its records stay
 
-The settings are the `[ict]` table of the configuration (`enabled`, `mode = "paper"`, `network`, `capital_usdc`; see
-`deploy/config.example.toml`). Real money for it is refused: `mode = "live"` with `network = "mainnet"` says "Real
-money for the ICT test is not offered in this version.", and no live mode of any kind is offered yet.
+The settings are the `[ict]` table of the configuration (`enabled`, `mode`, `network`, `capital_usdc`, and
+`master_address` if the practice account is not the configuration's own; see `deploy/config.example.toml`). Real money
+for it is refused at three places: `mode = "live"` with `network = "mainnet"` says "Real money for the ICT test is not
+offered in this version." when the settings are read, the ICT gate (below) refuses any network but testnet, and the
+practice venue refuses to sign for anything but the practice exchange.
+
+### On the practice exchange
+
+`[ict] mode = "live"` (only with `network = "testnet"`) makes the ICT test send its orders to the practice exchange.
+It still decides on real (mainnet) candles and books and sizes each trade by risk on the real prices; when it enters
+or exits it sends an IOC order to the practice exchange's own book with the usual perp slippage limit, rounded to that
+exchange's size rules and never under its minimum order. After an entry fills it places a reduce-only safety stop at
+twice the stop distance from the practice fill (the net if the bot stops running) and cancels it when the bot closes the
+trade. An entry the exchange rejects or does not fill is recorded with the exchange's reason, retried at most twice in
+the same minute, then the trade counts as not entered. An exit that fails is retried every minute until the position is
+flat (every exit is reduce-only, so it can never open or flip a position), with one alert after 15 minutes. Both results
+are kept: the real-market result as on paper, and beside it the practice exchange's own fills, fees and funding, read back
+from its records. The page, `status` and the weekly report show the real-market result first, with the sentence that the
+practice exchange's prices drift from the real market.
+
+Nothing signs until the ICT gate is open: the practice key (`keygen --network testnet`, approved for your account on the
+practice site), the account address, and the ICT test's own confirmation file, `ICT-LIVE-CONFIRMED.testnet` beside the
+daily one, which only `go-live --ict`, typed by you in a terminal, writes. The sentence names the ICT test, the practice
+network, the account, the API wallet and the money:
+
+    I approve practice trading by Crypto Bot's ICT test on testnet for the account <account> with the API wallet <wallet>, using at most <money> USDC of practice money.
+
+It is refused while the daily book is live on the same network, because both would trade the same account's Bitcoin and
+Ether. To switch it on, as root, in this order:
+
+    godspeed-crypto-bot keygen --network testnet                       # prints the practice key's address; approve it for your account on the practice site
+    godspeed-crypto-bot ict enable --mode live --network testnet --capital 1000 [--master <account>]
+    godspeed-crypto-bot go-live --ict                                  # you, in a terminal: type the sentence
+    godspeed-crypto-bot preflight --ict                                # ready: true; plain `preflight` lists what blocks the ICT test under "ict"
+
+`selftest` has a step for it ("ICT safety stop rests, then is cancelled"): it opens the smallest BTC position, places a
+far reduce-only stop, sees it resting, cancels it, sees it gone and closes the position again.
 
 Where the results show: `status` has an `ict` block; the page has a section "ICT test" (open trades, the last 20
 closed ones, wins and losses, the average result per trade in R, the net result, and the daily strategy's result over

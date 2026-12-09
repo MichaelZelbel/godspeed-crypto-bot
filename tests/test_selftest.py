@@ -65,6 +65,13 @@ class FakeTestnet:
         self.spot = {"USDC": 999.0} if in_spot else {}
         self.pos = {}  # coin -> [size, entry]
         self.fills, self.ledger, self.forbidden, self.actions = [], [], [], []
+        self.resting = []  # trigger orders waiting for their price
+        self.by_cloid = {}  # client order id -> what the exchange knows of that order
+        self.order_hook = None  # a test's own answer to an order: fn(wire_order, name) -> a status dict or None
+        self.sent = []  # every order wire the exchange received, in order
+        self.now_ms = lambda: int(time.time() * 1000)  # a test may give the exchange its own clock
+        self.funding = []  # funding rows the account was paid or charged
+        self.cancel_error = None  # a test may make every cancel fail with this answer
         self.ids = itertools.count(1000)
         self.asset_name = {i: u["name"] for i, u in enumerate(META["universe"])}
         self.asset_name.update({10000 + u["index"]: u["name"] for u in SPOT_META["universe"]})
@@ -130,11 +137,24 @@ class FakeTestnet:
             out["tokenToAvailableAfterMaintenance"] = [[0, str(self.spot.get("USDC", 0.0) - self.notional() / 80)]]
         return out
 
+    def frontend_open_orders(self, user):
+        return [{"coin": r["coin"], "side": "A" if not r["buy"] else "B", "sz": str(r["sz"]), "oid": r["oid"],
+                 "cloid": r["cloid"], "reduceOnly": r["reduce_only"], "isTrigger": True, "orderType": "Stop Market",
+                 "triggerPx": str(r["trigger_px"])} for r in self.resting]
+
+    def query_order_by_cloid(self, user, cloid):
+        o = self.by_cloid.get(cloid.to_raw())
+        if o is None:
+            return {"status": "unknownOid"}
+        return {"status": "order", "order": {"status": o["status"], "order": {
+            "coin": o["coin"], "origSz": str(o["orig"]), "sz": str(o["left"]), "oid": o["oid"],
+            "limitPx": str(o["px"])}}}
+
     def user_fills_by_time(self, user, start, end=None):
         return [f for f in self.fills if start <= f["time"] <= (end or 2**62)]
 
     def user_funding_history(self, user, start, end=None):
-        return []
+        return [r for r in self.funding if start <= r["time"] <= (end or 2**62)]
 
     def user_non_funding_ledger_updates(self, user, start, end=None):
         return [r for r in self.ledger if start <= r["time"] <= (end or 2**62)]
@@ -143,7 +163,7 @@ class FakeTestnet:
     def exchange_post(self, url_path, payload):
         a = payload["action"]
         self.actions.append(a["type"])
-        now = int(time.time() * 1000)
+        now = self.now_ms()
         if a["type"] == "order":
             if len({o["a"] >= 10000 for o in a["orders"]}) > 1:  # as testnet answered on 2026-10-17
                 return {"status": "ok", "response": {"type": "order", "data": {
@@ -164,6 +184,19 @@ class FakeTestnet:
                 "destinationDex": a["destinationDex"], "token": "USDC", "amount": a["amount"],
                 "usdcValue": a["amount"]}})
             return {"status": "ok", "response": {"type": "default"}}
+        if a["type"] == "cancelByCloid" and self.cancel_error:
+            return {"status": "ok", "response": {"type": "cancel", "data": {"statuses": [{"error": self.cancel_error}]}}}
+        if a["type"] == "cancelByCloid":
+            statuses = []
+            for c in a["cancels"]:
+                hit = next((r for r in self.resting if r["cloid"] == c["cloid"]), None)
+                if hit:
+                    self.resting.remove(hit)
+                    self.by_cloid[c["cloid"]]["status"] = "canceled"
+                    statuses.append("success")
+                else:
+                    statuses.append({"error": f"Order was never placed, already canceled, or filled. asset={c['asset']}"})
+            return {"status": "ok", "response": {"type": "cancel", "data": {"statuses": statuses}}}
         if a["type"] == "updateLeverage":
             return {"status": "ok", "response": {"type": "default"}}
         if a["type"] in ("withdraw3", "usdSend"):
@@ -177,6 +210,20 @@ class FakeTestnet:
             return {"status": "err", "response": f"Must deposit before performing actions. User: {signer.lower()}"}
         raise AssertionError(a)  # agentSetAbstraction included: the bot must never send it
 
+    def fire_stop(self):
+        """The exchange triggers the oldest resting stop: it closes the position at its trigger price, as a fill
+        carrying the stop's own client order id."""
+        r = self.resting.pop(0)
+        q, e = self.pos.pop(r["coin"])
+        px = float(r["trigger_px"])
+        fee = abs(q) * px * 0.00045
+        self._collateral(q * (px - e) - fee)
+        oid = next(self.ids)
+        self.by_cloid[r["cloid"]]["status"] = "triggered"
+        self.fills.append({"coin": r["coin"], "side": "B" if q < 0 else "A", "px": str(px), "sz": str(abs(q)),
+                           "time": self.now_ms(), "fee": str(fee), "feeToken": "USDC", "closedPnl": "0", "dir": "x",
+                           "hash": f"0x{oid:064x}", "oid": oid, "tid": oid + 500_000, "cloid": r["cloid"]})
+
     def _collateral(self, delta):
         if self.unified:
             self.spot["USDC"] = self.spot.get("USDC", 0.0) + delta
@@ -186,6 +233,20 @@ class FakeTestnet:
     def _order(self, o, now):
         name = self.asset_name[o["a"]]
         buy, sz, px = o["b"], float(o["s"]), float(o["p"])
+        self.sent.append(o)
+        if self.order_hook is not None:
+            answer = self.order_hook(o, name)
+            if answer is not None:
+                return answer
+        if "trigger" in o["t"]:
+            q, _e = self.pos.get(name, [0.0, 0.0])
+            if o["r"] and (q == 0 or (q > 0) == buy):
+                return {"error": "Reduce only order would increase position."}
+            oid = next(self.ids)
+            self.resting.append({"oid": oid, "coin": name, "buy": buy, "sz": sz, "cloid": o.get("c"),
+                                 "reduce_only": o["r"], "trigger_px": o["t"]["trigger"]["triggerPx"]})
+            self.by_cloid[o.get("c")] = {"oid": oid, "coin": name, "orig": sz, "left": sz, "px": px, "status": "open"}
+            return {"resting": {"oid": oid}}
         bid, ask = BOOKS[name]
         fill = ask if buy else bid
         if fill is None or (buy and px < fill) or (not buy and px > fill):
@@ -223,6 +284,7 @@ class FakeTestnet:
                 self.pos.pop(name, None)
             fee, fee_token = sz * fill * 0.00045, "USDC"
             self._collateral(-fee)
+        self.by_cloid[o.get("c")] = {"oid": oid, "coin": name, "orig": sz, "left": 0.0, "px": fill, "status": "filled"}
         self.fills.append({"coin": name, "side": "B" if buy else "A", "px": str(fill), "sz": str(sz), "time": now,
                            "fee": str(fee), "feeToken": fee_token, "closedPnl": "0", "dir": "x",
                            "hash": f"0x{oid:064x}", "oid": oid, "tid": oid + 500_000, "cloid": o.get("c")})
@@ -328,7 +390,7 @@ def test_selftest_runs_every_step_and_records_it(tcfg, tstore, mode):
     out = selftest.run(tcfg, v, tstore, sleep=lambda s: None)
     steps = {s["step"]: s for s in out["steps"]}
     assert out["ok"], [(s["step"], s["name"]) for s in out["steps"] if not s["ok"]]
-    assert sorted(steps) == [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert sorted(steps) == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     assert steps[1]["mode"] == mode and "agentSetAbstraction" not in fake.actions
     if mode == "unifiedAccount":  # 2: one USDC balance, nothing is transferred, anywhere
         assert "skipped" in steps[2] and "agentSendAsset" not in fake.actions
@@ -357,18 +419,24 @@ def test_selftest_runs_every_step_and_records_it(tcfg, tstore, mode):
     assert [(k, s, d) for k, s, d in fake.forbidden] == [("withdraw3", AGENT, selftest.SINK),
                                                          ("usdSend", AGENT, selftest.SINK)]
     # 6: the venue's ids reach the records and the export
-    assert steps[6]["fills_matching_selftest_cloids"] == len(fake.fills) == 6
+    assert steps[6]["fills_matching_selftest_cloids"] == 6 and len(fake.fills) == 8  # step 8 trades after step 6
     assert steps[6]["export_trade_rows_with_venue_ids"] == steps[6]["export_trade_rows"] == 6
     assert steps[6]["sample_trade"]["venue_tx_hash"].startswith("0x")
     # 7: testnet's Unit prices are refused by the peg guard; BTC has no spot at all
     assert steps[7]["refused"] == ["ETH", "SOL"] == steps[7]["gap_above_1pct"]
     assert steps[7]["coins_without_spot"] == ["BTC"]
-    assert not fake.pos
-    assert 0 < steps[8]["usdc_spent_on_fees_and_spreads"] < 1.0  # spreads and fees, counted once
+    # 8: the ICT test's safety stop: a reduce-only trigger order rested, was seen, was cancelled and seen gone
+    st = steps[8]
+    assert st["ok"] and st["seen_resting"] and st["reduce_only"] and st["cancelled"] and st["seen_gone"]
+    assert st["stop"]["status"] == "resting" and st["btc_perp_left"] == 0 and st["close"]["filled"] == -st["open"]["filled"]
+    assert st["resting_order"]["reduceOnly"] is True and st["resting_order"]["isTrigger"] is True
+    assert steps[8]["name"] == "ICT safety stop rests, then is cancelled"
+    assert fake.resting == [] and not fake.pos  # no order and no position is left
+    assert 0 < steps[9]["usdc_spent_on_fees_and_spreads"] < 1.0  # spreads and fees, counted once
     rows = tstore.selftest_steps(out["session"])
-    assert [r["step"] for r in rows] == [0, 1, 2, 3, 4, 5, 6, 7, 8] and all(r["ok"] for r in rows)
+    assert [r["step"] for r in rows] == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] and all(r["ok"] for r in rows)
     orders = tstore.db.execute("SELECT purpose, status FROM orders").fetchall()
-    assert len(orders) == 6 and {o["purpose"] for o in orders} == {"selftest"}
+    assert len(orders) == 8 and {o["purpose"] for o in orders} == {"selftest"}
     assert tstore.get("expected_holdings")["source"] == "after selftest"
 
 
@@ -378,7 +446,7 @@ def test_selftest_never_changes_the_mode_and_does_not_trade_in_an_unsupported_on
     out = selftest.run(tcfg, make_testnet_venue(fake), tstore, sleep=lambda s: None)
     steps = {s["step"]: s for s in out["steps"]}
     assert fake.mode == mode and not out["ok"] and not steps[1]["ok"]
-    assert sorted(steps) == [0, 1, 5, 6, 7, 8] and steps[5]["ok"] and steps[7]["ok"]  # no trading
+    assert sorted(steps) == [0, 1, 5, 6, 7, 9] and steps[5]["ok"] and steps[7]["ok"]  # no trading
     assert not fake.fills and "agentSetAbstraction" not in fake.actions
 
 
@@ -505,8 +573,8 @@ def test_a_unified_account_holding_positions_passes_steps_5_and_8(tcfg, tstore):
     out = selftest.run(tcfg, make_testnet_venue(fake), tstore, sleep=lambda s: None)
     steps = {s["step"]: s for s in out["steps"]}
     assert out["ok"], [(s["step"], s["name"]) for s in out["steps"] if not s["ok"]]
-    assert steps[8]["positions_before"] == {"BTC": 0.00238, "ETH": -0.067} and steps[8]["positions_changed"] == {}
-    assert steps[8]["includes_drift_of_positions_held_before"] is True
+    assert steps[9]["positions_before"] == {"BTC": 0.00238, "ETH": -0.067} and steps[9]["positions_changed"] == {}
+    assert steps[9]["includes_drift_of_positions_held_before"] is True
     assert {c: q for c, (q, e) in fake.pos.items()} == {c: q for c, (q, e) in before.items()}
 
 
@@ -550,7 +618,7 @@ def test_step_5_fails_when_the_withdrawable_usdc_falls_by_what_was_asked(tcfg, t
     assert not step5["ok"] and step5["withdrawable_drop"] == pytest.approx(3.0)
 
 
-def test_step_8_fails_when_a_position_is_left_changed(tcfg, tstore):
+def test_the_last_step_fails_when_a_position_is_left_changed(tcfg, tstore):
     class Sticky(FakeTestnet):
         def _order(self, o, now):
             res = super()._order(o, now)
@@ -559,8 +627,8 @@ def test_step_8_fails_when_a_position_is_left_changed(tcfg, tstore):
             return res
 
     out = selftest.run(tcfg, make_testnet_venue(Sticky()), tstore, sleep=lambda s: None)
-    step8 = next(s for s in out["steps"] if s["step"] == 8)
-    assert not step8["ok"] and "BTC" in step8["positions_changed"]
+    last = next(s for s in out["steps"] if s["step"] == 9)
+    assert not last["ok"] and "BTC" in last["positions_changed"]
 
 
 def test_a_position_held_the_other_way_round_is_left_as_it_was_found(tcfg, tstore):

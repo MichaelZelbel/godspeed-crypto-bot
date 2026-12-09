@@ -26,6 +26,10 @@ same Executor (and so the same orders/attempts records) as the daily run:
    them with the venue's ids (transaction hash, order id, trade id).
 7. The Unit peg guard on testnet's prices: a carry entry on every coin that has spot is offered to the same
    restriction the daily run applies; every coin whose spot is more than 1% off its perp must be refused.
+8. The ICT test's safety stop: the smallest BTC position is opened (a reduce-only stop needs a position to reduce),
+   a reduce-only stop is placed far from the price, seen resting in the exchange's list of open orders, cancelled and
+   seen gone, and the position is closed again. The step leaves no order and no position.
+9. The end: the account as it is left, and every coin back where the test found it.
 """
 
 from __future__ import annotations
@@ -42,7 +46,7 @@ from hyperliquid.utils.error import ClientError
 
 from . import export, safety
 from .config import API_URLS
-from .execution import Executor, Leg, Plan
+from .execution import Executor, Leg, Plan, cloid_for
 
 log = logging.getLogger(__name__)
 
@@ -521,6 +525,95 @@ class Selftest:
         return self.record(7, "Unit peg guard refuses carry entries on testnet's prices", refused == should and
                            bool(offer), detail)
 
+    # ---- 8. the ICT test's safety stop
+
+    def ict_safety_stop(self):
+        """Open the smallest position, place a far reduce-only stop, see it resting, cancel it, see it gone, close.
+        Whatever fails on the way, the stop is cancelled by its client order id (even when its answer was lost), the
+        position is closed on its own, and the end state is checked: flat, and no order of the test left."""
+        pi = self.venue.market.instruments()[("BTC", "perp")]
+        ex = self.executor()
+        cloid = cloid_for(self.day, "selftest", "ict-stop", self.session)
+        detail = {"stop_cloid": cloid}
+        errors = []
+        state = {"pos0": None, "long": True, "mid": None, "open_leg": None, "placed": None, "sent": False,
+                 "seen": None, "cancelled": None, "gone": None}
+
+        def mine(orders):
+            placed = state["placed"]
+            return [o for o in orders if str(o.get("cloid") or "").lower() == cloid.lower()
+                    or (placed is not None and placed.oid is not None and o.get("oid") == placed.oid)]
+
+        def fail(what, exc):
+            log.exception("selftest ICT safety stop: %s", what)
+            errors.append(f"{what}: {type(exc).__name__}: {exc}")
+
+        try:
+            state["pos0"] = self.venue.account().perp_size("BTC")
+            state["long"] = state["pos0"] >= 0  # the side that cannot net against what is held
+            state["mid"] = mid = self.venue.market.mids()[pi.name]
+            size = _ceil_size(pi, PERP_USD, mid)
+            open_leg = state["open_leg"] = Leg("BTC", pi, size if state["long"] else -size, mid, purpose="selftest")
+            if not self.unified:
+                ex.balance_before_trading(Plan([open_leg], [], []), self.venue.account(),
+                                          self.cfg.guard.spot_usdc_reserve)
+            ex.run_group([open_leg])
+            ex.finish(open_leg, "filled" if open_leg.fill_ratio >= 0.999 else ("partial" if open_leg.filled else "unfilled"))
+            detail["open"] = _leg_brief(open_leg)
+            opened = self.venue.account().perp_size("BTC") - state["pos0"]
+            if pi.round_size(opened):
+                long = state["long"]
+                trigger = pi.round_price(mid * (0.6 if long else 1.4))  # far from the price: it must not trigger
+                state["sent"] = True
+                placed = state["placed"] = self.venue.place_stop(pi, not long, abs(pi.round_size(opened)), trigger, cloid)
+                detail["stop"] = {"status": placed.status, "trigger_px": trigger, "oid": placed.oid,
+                                  "error": placed.error}
+                if placed.status == "resting":
+                    listed = _wait(lambda: mine(self.venue.open_orders()), bool, self.sleep)
+                    state["seen"] = bool(listed)
+                    detail["resting_order"] = {k: listed[0].get(k) for k in ("coin", "side", "sz", "triggerPx", "reduceOnly",
+                                                                            "isTrigger", "orderType")} if listed else None
+                    detail["reduce_only"] = bool(state["seen"] and listed[0].get("reduceOnly") is not False)
+        except Exception as exc:  # noqa: BLE001 - the clean-up below still runs
+            fail("opening or placing", exc)
+        finally:
+            placed = state["placed"]
+            if state["sent"] and (placed is None or placed.status != "rejected"):
+                try:  # a stop whose answer was lost may rest all the same: cancelled by its id whatever was heard
+                    res = self.venue.cancel(pi, cloid)
+                    state["cancelled"] = res.status in ("cancelled", "gone")
+                    detail["cancel"] = {"status": res.status, "error": res.error}
+                except Exception as exc:  # noqa: BLE001
+                    fail("cancelling the stop", exc)
+            try:
+                opened = self.venue.account().perp_size("BTC") - state["pos0"] if state["pos0"] is not None else 0.0
+                if pi.round_size(opened):
+                    mid2 = self.venue.market.mids()[pi.name]
+                    close_leg = Leg("BTC", pi, pi.round_size(-opened), mid2, purpose="selftest",
+                                    reduce_only=_reduces(state["pos0"], opened))
+                    ex.run_group([close_leg])
+                    ex.finish(close_leg, "filled" if close_leg.fill_ratio >= 0.999
+                              else ("partial" if close_leg.filled else "unfilled"))
+                    detail["close"] = _leg_brief(close_leg)
+            except Exception as exc:  # noqa: BLE001
+                fail("closing the position", exc)
+        left = None
+        try:
+            if state["sent"]:
+                state["gone"] = not _wait(lambda: mine(self.venue.open_orders()), lambda o: not o, self.sleep)
+            left = self.venue.account().perp_size("BTC") - state["pos0"] if state["pos0"] is not None else None
+        except Exception as exc:  # noqa: BLE001
+            fail("checking the end state", exc)
+        if errors:
+            detail["errors"] = errors
+        detail.update({"seen_resting": state["seen"], "cancelled": state["cancelled"], "seen_gone": state["gone"],
+                       "btc_perp_left": left})
+        open_leg = state["open_leg"]
+        ok = bool(not errors and state["seen"] and detail.get("reduce_only") and state["cancelled"] and state["gone"]
+                  and open_leg is not None and open_leg.fill_ratio >= 0.9 and left is not None
+                  and abs(left) < 10 ** -pi.sz_decimals / 2)
+        return self.record(8, "ICT safety stop rests, then is cancelled", ok, detail)
+
     # ---- the whole test
 
     def run(self):
@@ -539,7 +632,7 @@ class Selftest:
             self.positions_before = {c: p.size for c, p in before.positions.items()}
             steps = [(5, self.forbidden_moves), (6, self.records_and_export), (7, self.peg_guard)]
             if self.balance_mode():  # trading only in a mode the bot supports
-                steps = [(2, self.usdc_round_trip), (3, self.spot_through_batch), (4, self.perp_open_close)] + steps
+                steps = [(2, self.usdc_round_trip), (3, self.spot_through_batch), (4, self.perp_open_close)] + steps + [(8, self.ict_safety_stop)]
             for number, step in steps:
                 try:
                     step()
@@ -555,7 +648,7 @@ class Selftest:
                        for c in set(self.positions_before) | set(now_pos)
                        if not math.isclose(self.positions_before.get(c, 0.0), now_pos.get(c, 0.0),
                                            rel_tol=0.0, abs_tol=1e-9)}
-            self.record(8, "end", not changed, {"account": _account_brief(after),
+            self.record(9, "end", not changed, {"account": _account_brief(after),
                                                 "positions_before": self.positions_before,
                                                 "positions_changed": changed,
                                                 "usdc_spent_on_fees_and_spreads": round(cost, 6),

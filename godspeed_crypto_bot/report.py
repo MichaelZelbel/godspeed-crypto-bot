@@ -113,8 +113,14 @@ def ict_doc(cfg, store, today: date):
         return None
     since = int(datetime.combine(today - timedelta(days=7), datetime.min.time(), tzinfo=timezone.utc).timestamp() * 1000)
     week = [r for r in v["closed"] if r["exit_ts"] >= since]
-    return {"started": v["start"]["day"], "starting_money": v["start"]["money"], "money": v["money"],
-            "week": ict_book.stats(week), "all": v["totals"], "verdict": v["verdict"]}
+    doc = {"started": v["start"]["day"], "starting_money": v["start"]["money"], "money": v["money"],
+           "week": ict_book.stats(week), "all": v["totals"], "verdict": v["verdict"]}
+    if cfg.ict.mode == "live":
+        week_rows = [r for r in v["rows"] if r["exit_ts"] is not None and r["exit_ts"] >= since
+                     and (r["entry_ts"] is not None or r["status"] == "not_entered")]
+        doc["practice"] = {"week": ict_book.practice_stats(week_rows), "all": v["practice"],
+                           "note": ict_book.DRIFT_SENTENCE}
+    return doc
 
 
 def _ict_lines(doc):
@@ -134,6 +140,14 @@ def _ict_lines(doc):
     else:
         lines.append(f"- Is the average result after costs above zero? {'Yes' if doc['verdict'] else 'No'}, over "
                      f"{doc['all']['trades']} closed trades.")
+    if doc.get("practice"):  # after the real-market numbers above, never before them
+        def pline(title, p):
+            return (f"- {title}: {p['trades']} trades recorded by the exchange, net {_usd(p['net_usdc'])} USDC after "
+                    f"{_usd(p['fees_usdc'])} USDC of fees and {_usd(p['funding_usdc'])} USDC of funding, "
+                    f"{p['not_entered']} entries it did not fill")
+
+        lines += ["", "On the practice exchange (what its own records say):", pline("Last 7 days", doc["practice"]["week"]),
+                  pline("Since the start", doc["practice"]["all"]), doc["practice"]["note"]]
     return lines + [""]
 
 
