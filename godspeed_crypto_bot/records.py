@@ -360,6 +360,51 @@ CREATE TABLE IF NOT EXISTS news_scores (
     source_quality REAL,
     UNIQUE(event_id)
 );
+CREATE TABLE IF NOT EXISTS news_book_state (
+    book TEXT PRIMARY KEY,
+    start_day TEXT NOT NULL,
+    starting_capital REAL NOT NULL,
+    cash REAL NOT NULL,
+    positions TEXT NOT NULL,
+    peak_equity REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS news_book_runs (
+    id INTEGER PRIMARY KEY,
+    day TEXT NOT NULL UNIQUE,
+    decision_ts REAL NOT NULL,
+    previous_cutoff REAL NOT NULL,
+    prices TEXT NOT NULL,
+    mix_targets TEXT NOT NULL,
+    positive_assets TEXT NOT NULL,
+    adverse_assets TEXT NOT NULL,
+    score_ids TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS news_book_decisions (
+    id INTEGER PRIMARY KEY,
+    run_id INTEGER NOT NULL REFERENCES news_book_runs(id),
+    day TEXT NOT NULL,
+    book TEXT NOT NULL,
+    targets TEXT NOT NULL,
+    before_positions TEXT NOT NULL,
+    after_positions TEXT NOT NULL,
+    trades TEXT NOT NULL,
+    fees REAL NOT NULL,
+    slippage REAL NOT NULL,
+    equity REAL NOT NULL,
+    reasons TEXT NOT NULL,
+    UNIQUE(day, book)
+);
+CREATE TABLE IF NOT EXISTS news_book_equity (
+    day TEXT NOT NULL,
+    book TEXT NOT NULL,
+    equity REAL NOT NULL,
+    drawdown REAL NOT NULL,
+    fees REAL NOT NULL,
+    slippage REAL NOT NULL,
+    PRIMARY KEY (day, book)
+);
 CREATE VIEW IF NOT EXISTS skipped_orders AS
     SELECT id, run_id, ts, mode, network, day, purpose, coin, market, side, size, decision_mid, notional, reason
     FROM orders WHERE status LIKE 'skipped%';
