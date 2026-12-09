@@ -12,6 +12,8 @@ ATOM = b"""<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>event-2</id>
 <published>2026-12-08T11:00:00Z</published></entry></feed>"""
 STATUS = json.dumps({"incidents": [{"id": "inc-1", "name": "API delayed", "created_at": "2026-12-08T12:00:00Z",
                                      "shortlink": "https://stspg.io/x", "incident_updates": [{"body": "Investigating"}]}]}).encode()
+CFTC = b'''<html><body><table><tbody><tr><td><time datetime="2026-12-07T21:28:15Z">12/07/2026</time></td>
+<td><a href="/PressRoom/PressReleases/9335-26" hreflang="en">A CFTC release</a>, 9335-26</td></tr></tbody></table></body></html>'''
 
 
 def store(tmp_path):
@@ -81,6 +83,25 @@ def test_html_is_not_accepted_as_an_empty_feed(tmp_path):
     assert out["failed"] == 1 and out["sources"] == 0
     failure = s.db.execute("SELECT detail FROM news_fetches").fetchone()[0]
     assert "not RSS or Atom" in failure
+
+
+def test_the_official_cftc_listing_is_bounded_point_in_time_html(tmp_path):
+    s = store(tmp_path)
+    source = news.FeedSource("cftc", "https://www.cftc.gov/PressRoom/PressReleases", "cftc_html")
+    out = news.collect(s, (source,), lambda _source: CFTC, now=100)
+    assert out == {"sources": 1, "events": 1, "inserted": 1, "failed": 0}
+    row = s.db.execute("SELECT * FROM news_events").fetchone()
+    assert row["source_id"] == "9335-26" and row["title"] == "A CFTC release"
+    assert row["url"] == "https://www.cftc.gov/PressRoom/PressReleases/9335-26"
+    assert row["published_at"] == 1796678895
+
+
+def test_cftc_structure_changes_are_recorded_as_a_parse_failure(tmp_path):
+    s = store(tmp_path)
+    source = news.FeedSource("cftc", "https://www.cftc.gov/PressRoom/PressReleases", "cftc_html")
+    out = news.collect(s, (source,), lambda _source: b"<html><body>changed</body></html>", now=100)
+    assert out["failed"] == 1 and out["events"] == 0
+    assert "contained no press releases" in s.db.execute("SELECT detail FROM news_fetches").fetchone()[0]
 
 
 def test_bls_has_a_source_specific_identifying_user_agent(monkeypatch):

@@ -16,6 +16,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
+from urllib.parse import urljoin
 
 from .names import CONTACT_EMAIL, NAME, REPOSITORY_URL
 
@@ -48,7 +50,7 @@ SOURCES = (
     FeedSource("coindesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
     FeedSource("decrypt", "https://decrypt.co/feed"),
     FeedSource("sec", "https://www.sec.gov/news/pressreleases.rss"),
-    FeedSource("cftc", "https://www.cftc.gov/PressRoom/PressReleases/rss"),
+    FeedSource("cftc", "https://www.cftc.gov/PressRoom/PressReleases", "cftc_html"),
     FeedSource("federal-reserve", "https://www.federalreserve.gov/feeds/press_all.xml"),
     FeedSource("bls", "https://www.bls.gov/feed/bls_latest.rss", user_agent=f"GodspeedCryptoBot/1.0 {CONTACT_EMAIL}"),
     FeedSource("ethereum", "https://blog.ethereum.org/feed.xml"),
@@ -130,12 +132,50 @@ def parse_statuspage(source: FeedSource, payload: bytes, fetched_at: float) -> l
     return out
 
 
+class _CftcParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.published = None
+        self.link = None
+        self.title = []
+        self.items = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "time" and attrs.get("datetime"):
+            self.published = attrs["datetime"]
+        if tag == "a" and re.fullmatch(r"/PressRoom/PressReleases/[0-9]+-[0-9]+", attrs.get("href", "")):
+            self.link = attrs["href"]
+            self.title = []
+
+    def handle_data(self, data):
+        if self.link is not None:
+            self.title.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.link is not None:
+            self.items.append((self.link, "".join(self.title), self.published))
+            self.link = None
+            self.title = []
+
+
+def parse_cftc(source: FeedSource, payload: bytes, fetched_at: float) -> list[NewsEvent]:
+    parser = _CftcParser()
+    parser.feed(payload.decode("utf-8", errors="replace"))
+    if not parser.items:
+        raise ValueError("the CFTC press-release page contained no press releases")
+    return [_event(source.name, href.rsplit("/", 1)[-1], urljoin(source.url, href), title, "",
+                   _published(published), fetched_at) for href, title, published in parser.items]
+
+
 def parse(source: FeedSource, payload: bytes, fetched_at: float) -> list[NewsEvent]:
     if len(payload) > MAX_RESPONSE_BYTES:
         raise ValueError(f"response is larger than {MAX_RESPONSE_BYTES} bytes")
-    return parse_statuspage(source, payload, fetched_at) if source.kind == "statuspage" else parse_feed(
-        source, payload, fetched_at
-    )
+    if source.kind == "statuspage":
+        return parse_statuspage(source, payload, fetched_at)
+    if source.kind == "cftc_html":
+        return parse_cftc(source, payload, fetched_at)
+    return parse_feed(source, payload, fetched_at)
 
 
 def fetch(source: FeedSource, timeout: float = 20.0) -> bytes:
