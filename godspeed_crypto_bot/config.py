@@ -150,6 +150,11 @@ class Config:
         return self.state_path / "ICT-HALT"
 
     @property
+    def ict_restart_path(self):
+        """`ict enable` leaves this note after a halt: the book then makes a new, written-down start."""
+        return self.state_path / "ICT-RESTART"
+
+    @property
     def reports_path(self):
         return self.state_path / "reports"
 

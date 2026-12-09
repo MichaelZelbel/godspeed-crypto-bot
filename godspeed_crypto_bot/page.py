@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from . import config, ict_book, strategy_file
+from . import config, records, strategy_file
 from .names import DISPLAY_NAME
 from .names import PAGE_DIR as PAGE_DIR_NAME
 
@@ -811,6 +811,10 @@ def ict_load(cfg):
     if db is None:
         return None
     try:
+        if not records.ict_started(db, cfg.ict.mode, cfg.ict.network):
+            return None  # never switched on: the ICT code is not even loaded
+        from . import ict_book
+
         return ict_book.view(db, cfg.ict.mode, cfg.ict.network)
     finally:
         db.close()
@@ -847,6 +851,8 @@ def ict_open_sentence(t):
 
 def ict_section(v, cfg, main=None):
     """The page's section "ICT test", from ``ict_book.view``; v is None when it has no records yet."""
+    from . import ict_book
+
     label = "play money, paper" if cfg.ict.mode == "paper" else f"play money on the {cfg.ict.network} practice exchange"
     out = ['<h2 style="margin-top:44px">ICT test</h2>',
            f'<p class="small"><span class="badge">{_esc(label)}</span> A second, separate book that tests one trading '

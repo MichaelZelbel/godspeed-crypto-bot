@@ -187,9 +187,9 @@ main() {
   fi
   # Stop the timers while the files change (a run already started finishes on the files it loaded). The ICT test's
   # timer is the one the installer never switches on by itself: it is stopped like the others and started again
-  # only if it was running, so an update leaves it as it was.
+  # only if it was switched on (enabled), so an update, and a rerun after a failed one, leaves it as it was.
   local k ict_was_running=no
-  systemctl is-active --quiet "$NAME-ict.timer" 2>/dev/null && ict_was_running=yes
+  systemctl is-enabled --quiet "$NAME-ict.timer" 2>/dev/null && ict_was_running=yes
   for k in daily guard deadline report terms relay ict; do systemctl stop "$NAME-$k.timer" 2>/dev/null || true; done
   # A run that is going on finishes (up to five minutes) before its files change; one that is still going then is
   # stopped (an interrupted daily run resumes with the decision it saved).
@@ -265,7 +265,7 @@ main() {
   systemctl daemon-reload
   for k in daily guard deadline report terms relay; do systemctl enable --now "$NAME-$k.timer" >/dev/null 2>&1 \
     || die "Could not start the $NAME-$k timer; see: systemctl status $NAME-$k.timer"; done
-  # The ICT test's units are installed and checked above; its timer runs only where it ran before ('$NAME ict enable' starts it).
+  # The ICT test's units are installed and checked above; its timer runs only where it was switched on before ('$NAME ict enable' starts it).
   if [ "$ict_was_running" = yes ]; then
     systemctl start "$NAME-ict.timer" >/dev/null 2>&1 || die "Could not start the $NAME-ict timer again; see: systemctl status $NAME-ict.timer"
   fi

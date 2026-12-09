@@ -9,6 +9,8 @@ dependencies = [
     # Same numpy and pandas as the research's uv.lock, so the strategy arithmetic is the research's to the last bit.
     "numpy==2.5.3",
     "pandas==3.0.6",
+    # The ICT test reads New York time from the IANA zone files; a server without system ones still has them.
+    "tzdata==2026.5",
 ]
 
 [project.scripts]

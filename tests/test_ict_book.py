@@ -52,41 +52,51 @@ class Clock:
 
 
 class IctMarket(MarketData):
-    """BTC candles: the given 15-minute bars, and 1-minute candles flat at ``flat`` except where scripted. It serves
-    candles up to the clock's now, the running one included, as the exchange does."""
+    """BTC (and, when given, ETH) candles: the 15-minute bars given, and 1-minute candles flat at ``flat`` except
+    where scripted. As Hyperliquid's candleSnapshot does, it serves only the latest ``cap`` candles of an interval
+    (5,000) and up to the clock's now, the running candle included. ``held`` says whether the trading lock is held
+    (the book must not read the exchange while it is)."""
 
     network = "mainnet"
 
-    def __init__(self, clock, bars, flat=1010.0, minutes=None):
-        self.clock, self.bars, self.flat, self.minutes = clock, bars, flat, minutes or {}
-        self.calls, self.fail = [], False
+    def __init__(self, clock, bars, flat=1010.0, minutes=None, eth_bars=None, eth_minutes=None, cap=5000):
+        self.clock, self.flat, self.cap = clock, flat, cap
+        self.data = {"BTC": (bars, minutes or {}), "ETH": (eth_bars or [], eth_minutes or {})}
+        self.bars, self.minutes = bars, minutes or {}
+        self.calls, self.fail, self.locked = [], False, lambda: False
+        self.read_while_locked = []
 
     def instruments(self):
         return dict(INSTRUMENTS)
 
     def intraday_candles(self, inst, interval, start_ms, end_ms):
         self.calls.append((inst.coin, interval, start_ms, end_ms))
+        if self.locked():
+            self.read_while_locked.append((inst.coin, interval))
         if self.fail:
             raise ConnectionError("the exchange is not answering")
-        if inst.coin != "BTC":
-            return []
+        bars, minutes = self.data[inst.coin]
         last = min(end_ms, self.clock.now_ms)
         if interval == "15m":
-            return [IntradayCandle(b.t, b.t + INTERVAL_MS - 1, b.open, b.high, b.low, b.close)
-                    for b in self.bars if start_ms <= b.t <= last]
-        out, t = [], -(-start_ms // MINUTE) * MINUTE
-        while t <= last:
-            o, h, lo, c = self.minutes.get(t, (self.flat,) * 4)
-            out.append(IntradayCandle(t, t + MINUTE - 1, o, h, lo, c))
-            t += MINUTE
-        return out
+            out = [IntradayCandle(b.t, b.t + INTERVAL_MS - 1, b.open, b.high, b.low, b.close)
+                   for b in bars if b.t <= self.clock.now_ms]
+        elif not bars:
+            return []
+        else:
+            out, t = [], (self.clock.now_ms // MINUTE) * MINUTE - (self.cap - 1) * MINUTE
+            while t <= self.clock.now_ms:
+                o, h, lo, c = minutes.get(t, (self.flat,) * 4)
+                out.append(IntradayCandle(t, t + MINUTE - 1, o, h, lo, c))
+                t += MINUTE
+        out = out[-self.cap:]  # only the latest candles exist, whatever range is asked
+        return [c for c in out if start_ms <= c.t <= last]
 
     def l2_book(self, inst):
         m = self.flat
         return ([(m * (1 - 0.0001 * k), 1e9) for k in range(1, 6)], [(m * (1 + 0.0001 * k), 1e9) for k in range(1, 6)])
 
     def mids(self):
-        return {"BTC": self.flat, "ETH": 2500.0}
+        return {"BTC": self.flat, "ETH": self.flat}
 
     def daily_candles(self, inst, start, end):
         return []
@@ -101,7 +111,7 @@ class IctMarket(MarketData):
 class Rig:
     """One ICT book with its own folders, records, market and clock."""
 
-    def __init__(self, root, overrides=None, n=44, flat=1010.0, minutes=None, short=False):
+    def __init__(self, root, overrides=None, n=44, flat=1010.0, minutes=None, short=False, eth_minutes=None, cap=5000):
         root.mkdir(parents=True, exist_ok=True)
         self.cfg = config.Config(state_dir=str(root / "state"), relay_dir=str(root / "relay"),
                                  confirm_dir=str(root)).validate()
@@ -109,12 +119,15 @@ class Rig:
         self.store = records.Store(self.cfg.db_path, self.cfg.mode, self.cfg.network)
         self.clock = Clock()
         bars, _ = build(WED, mirrored(overrides or LONG) if short else (overrides or LONG), n=n)
-        self.market = IctMarket(self.clock, bars, flat, minutes)
+        self.market = IctMarket(self.clock, bars, flat, minutes, bars if eth_minutes is not None else None,
+                                eth_minutes, cap)
+        self.factory = lambda: self.market
         self.calls = Calls(self.cfg)
         self.last = None
 
     def book(self):
-        return ict_book.IctBook(self.cfg, self.store, self.market, notify.Notifier(self.cfg, self.store), self.clock)
+        return ict_book.IctBook(self.cfg, self.store, None, notify.Notifier(self.cfg, self.store), self.clock,
+                                market_factory=lambda: self.factory())
 
     def run(self, hh, mm, sec=30):
         self.clock.now_ms = at(hh, mm) + sec * 1000
@@ -513,15 +526,22 @@ def test_ict_enable_writes_the_settings_and_starts_the_timer_and_disable_stops_i
     assert code == 0 and ctl.calls == [["systemctl", "enable", "--now", f"{NAME}-ict.timer"]]
     cfg = config.load(p)
     assert cfg.ict.enabled and cfg.ict.capital_usdc == 250 and cfg.ict.mode == "paper"
-    assert not (tmp_path / "state" / "ICT-HALT").exists()  # switching it on again is the owner's word
+    assert not (tmp_path / "state" / "ICT-HALT").exists()  # switching it on again is the owner's word...
+    assert json.loads((tmp_path / "state" / "ICT-RESTART").read_text()) == {"capital": 250.0}  # ...and a new start
     assert "[limits]" in p.read_text() and p.read_text().index("[ict]") > p.read_text().index("[limits]")
-    assert "play money on paper" in capsys.readouterr().out
+    said = capsys.readouterr().out
+    assert "new starting point" in said and "250 USDC if it has never traded, otherwise the money it has now" in said
     ctl = Systemctl()
     assert cli._ict_switch(Namespace(action="disable", ict_mode=None, ict_network=None, ict_capital=None), p,
                            run=ctl) == 0
-    assert ctl.calls == [["systemctl", "disable", "--now", f"{NAME}-ict.timer"]]
+    assert ctl.calls == [[uninstall.WRAPPER, "ict", "close"], ["systemctl", "disable", "--now", f"{NAME}-ict.timer"]]
     assert config.load(p).ict.enabled is False and config.load(p).ict.capital_usdc == 250
-    assert "records" in capsys.readouterr().out
+    assert "open trades are closed" in capsys.readouterr().out
+    # closing its open trades failed: nothing is switched off, and it says so
+    p.write_text(p.read_text().replace("enabled = false", "enabled = true"))
+    assert cli._ict_switch(Namespace(action="disable", ict_mode=None, ict_network=None, ict_capital=None), p,
+                           run=Systemctl(1)) == 1
+    assert config.load(p).ict.enabled is True and "was not switched off" in capsys.readouterr().err
     # a timer that will not start is said, not hidden
     assert cli._ict_switch(Namespace(action="enable", ict_mode=None, ict_network=None, ict_capital=None), p,
                            run=Systemctl(1)) == 1
@@ -574,7 +594,7 @@ def test_the_installer_installs_and_verifies_both_units_but_never_enables_the_ti
     assert enabling and not any("ict" in ln for ln in enabling)  # the loop that switches timers on has no ict in it
     assert "systemctl enable" not in "\n".join(ln for ln in text.splitlines() if "ict" in ln)
     # an update stops it with the others while the files change, and starts it again only if it was running
-    assert 'systemctl is-active --quiet "$NAME-ict.timer" 2>/dev/null && ict_was_running=yes' in text
+    assert 'systemctl is-enabled --quiet "$NAME-ict.timer" 2>/dev/null && ict_was_running=yes' in text  # enabled, not active
     assert 'if [ "$ict_was_running" = yes ]; then' in text and 'systemctl start "$NAME-ict.timer"' in text
     assert text.count("daily guard deadline report terms relay ict") == 3  # stop timers, wait for services, stop services
 
@@ -605,3 +625,184 @@ def test_uninstall_removes_the_two_ict_units(cfg, tmp_path):
     assert ["systemctl", "disable", "--now", f"{NAME}-ict.timer"] in calls
     assert ["systemctl", "stop", f"{NAME}-ict.service"] in calls
     assert "ict" in uninstall.UNIT_KINDS
+
+
+# ---------------------------------------------------------------------------------------------
+# The review's findings: the lock, both coins in one order, the 5,000-candle window, the halt, failures
+
+
+def test_the_exchange_is_read_before_the_trading_lock_and_never_while_it_is_held(tmp_path, monkeypatch):
+    r = make(tmp_path, minutes=FILL)
+    state = {"held": False}
+    real = bot.trading_lock
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def watching(cfg, wait=True, timeout=600):
+        with real(cfg, wait=wait, timeout=timeout) as got:
+            state["held"] = True
+            try:
+                yield got
+            finally:
+                state["held"] = False
+
+    monkeypatch.setattr(bot, "trading_lock", watching)
+    r.market.locked = lambda: state["held"]
+    start_and_find(r)
+    r.run(4, 51)
+    assert r.rows()[0]["status"] == "open" and r.market.calls and r.market.read_while_locked == []
+
+
+def test_a_refused_entry_on_a_minute_that_also_reaches_the_stop_is_just_refused(tmp_path):
+    r = make(tmp_path, minutes={at(4, 50): (1006, 1006, 990, 1000)})
+    r.run(4, 44)
+    add_row(r, status="open", walked_to=10**15, entry_ts=at(4, 0), entry_px=1000.0, entry_fee=0.0, size=1.0,
+            risk_usdc=5.0)
+    r.run(4, 46)
+    r.run(4, 51)
+    r.run(4, 52)  # and the next minute works: no row without a size is ever "stopped out"
+    t = [x for x in r.rows() if x["shift_ts"] != 1][0]
+    assert t["status"] == "refused" and t["size"] is None and t["pnl_usdc"] is None
+    assert r.book().get("failures", 0) == 0
+    r.store.close()
+
+
+def two_coin_script():
+    btc = {at(4, 47): (1006, 1006, 1004, 1005), at(5, 0): (1000, 1001, 998, 1000)}  # in at 04:47, stopped at 05:00
+    eth = {at(4, 50): (1006, 1006, 1004, 1005), at(5, 10): (1010, 1017, 1010, 1016)}  # in at 04:50, target at 05:10
+    return btc, eth
+
+
+def test_a_missed_stretch_with_two_coins_is_walked_in_one_time_order(tmp_path):
+    btc, eth = two_coin_script()
+    every = make(tmp_path, "every", minutes=btc, eth_minutes=eth)
+    missed = make(tmp_path, "missed", minutes=btc, eth_minutes=eth)
+    for rr in (every, missed):
+        rr.run(4, 44)
+        rr.run(4, 46)
+    for minute in range(47, 73):
+        every.run(4 + minute // 60, minute % 60)
+    missed.run(5, 12)  # nothing ran for 26 minutes
+    assert {t["coin"]: t["status"] for t in every.rows()} == {"BTC": "lost", "ETH": "won"}
+    assert missed.key() == every.key()  # every trade identical to the cent, ETH sized before BTC's loss was booked
+    eth_row = [t for t in missed.rows() if t["coin"] == "ETH"][0]
+    assert eth_row["size"] == pytest.approx(1000 * 0.01 / (1004.5 - 998.5005), abs=1e-4)  # on 1,000, not on less
+    for rr in (every, missed):
+        rr.store.close()
+
+
+def test_the_25_percent_floor_is_checked_after_every_candle_of_a_catch_up(tmp_path):
+    btc, _eth = two_coin_script()
+    eth = {at(5, 5): (1006, 1006, 1004, 1005)}  # ETH would enter at 05:05, after BTC's stop at 05:00
+    r = make(tmp_path, minutes=btc, eth_minutes=eth)
+    r.run(4, 44)
+    add_closed(r, -245.0)  # 755 of 1,000: BTC's loss at 05:00 takes it under 750
+    r.run(4, 46)
+    out = r.run(5, 12)  # BTC's stop comes before ETH's entry at 05:00 would be sized and sent
+    assert out["status"] == "halted" and r.cfg.ict_halt_path.exists()
+    eth_row = [t for t in r.rows() if t["coin"] == "ETH"][0]
+    assert eth_row["entry_ts"] is None and eth_row["status"] in ("cancelled_halt", "waiting")
+    r.store.close()
+
+
+def test_a_stretch_the_exchange_no_longer_has_is_walked_over_15_minute_candles_stop_first(tmp_path):
+    bars = {**LONG, 22: (1005, 1006, 997, 1000)}  # the 05:30 15-minute candle reaches the stop (998.5)
+    r = make(tmp_path, overrides=bars, n=70, minutes=FILL, cap=120)  # 1-minute candles: only the latest 120
+    start_and_find(r)
+    r.run(4, 51)
+    assert r.rows()[0]["status"] == "open"
+    r.cfg.halt_path.write_text("down for the night\n")
+    r.run(5, 0)
+    r.cfg.halt_path.unlink()
+    r.run(12, 0)  # back at noon: the 1-minute candles start at 10:00
+    [t] = r.rows()
+    assert t["status"] == "lost" and t["exit_ts"] == at(5, 30)  # not skipped: the stop came first, at 05:30
+    assert t["exit_px"] == pytest.approx(t["stop"] * 0.9999) and t["pnl_usdc"] < 0
+    r.store.close()
+
+
+def test_an_exchange_that_cannot_be_reached_is_a_failure_like_any_other(tmp_path, monkeypatch):
+    r = make(tmp_path)
+
+    def unreachable():
+        raise ConnectionError("no route to the exchange")
+
+    monkeypatch.setattr(ict_book, "mainnet_market", unreachable)
+    for i in range(14):  # the production path: the market is built inside the run
+        with pytest.raises(ConnectionError):
+            r.clock.now_ms = at(4, 44) + i * MINUTE
+            ict_book.run_once(r.cfg, r.store, notify.Notifier(r.cfg, r.store), clock=r.clock)
+        assert r.calls.texts() == []
+    with pytest.raises(ConnectionError):
+        ict_book.run_once(r.cfg, r.store, notify.Notifier(r.cfg, r.store), clock=r.clock)
+    [text] = r.calls.texts()
+    assert "15 times" in text and "no route" in text
+    r.store.close()
+
+
+def test_halt_stops_the_real_run_before_it_even_builds_its_market(tmp_path, monkeypatch):
+    r = make(tmp_path)
+    r.cfg.halt_path.write_text("halted\n")
+
+    def never():
+        raise AssertionError("the market was built while HALT was there")
+
+    monkeypatch.setattr(ict_book, "mainnet_market", never)
+    r.clock.now_ms = at(4, 46)
+    assert ict_book.run_once(r.cfg, r.store, clock=r.clock)["status"] == "halted"
+    r.cfg.halt_path.unlink()
+    r.cfg.ict_halt_path.write_text("its own halt\n")  # and the same for its own halt with nothing open
+    assert ict_book.run_once(r.cfg, r.store, clock=r.clock)["status"] == "halted"
+    r.store.close()
+
+
+def test_a_halt_that_could_not_close_its_trades_closes_them_on_the_next_run_and_alerts_once(tmp_path, monkeypatch):
+    r = make(tmp_path, minutes=FILL)
+    start_and_find(r)
+    r.run(4, 51)
+    add_closed(r, -300.0)
+    real = ict_book.IctBook.send_order
+    monkeypatch.setattr(ict_book.IctBook, "send_order", lambda self, *a, **k: None)  # the exits cannot be sent
+    assert r.run(4, 52)["status"] == "halted"
+    assert r.cfg.ict_halt_path.exists() and r.rows()[0]["status"] == "open"  # still open, and it is said
+    assert len(r.calls.texts()) == 1
+    monkeypatch.setattr(ict_book.IctBook, "send_order", real)
+    assert r.run(4, 53)["status"] == "halted"  # the halt stops entries, never exits
+    assert r.rows()[0]["status"] == "halted" and r.rows()[0]["exit_px"] is not None
+    assert len(r.calls.texts()) == 1
+    r.store.close()
+
+
+def test_ict_enable_after_a_halt_makes_a_new_start_and_the_book_goes_on(tmp_path, capsys):
+    r = make(tmp_path, minutes=FILL)
+    start_and_find(r)
+    r.run(4, 51)
+    add_closed(r, -300.0)
+    r.run(4, 52)
+    assert r.cfg.ict_halt_path.exists()
+    money_then = r.book().money()
+    p = tmp_path / "config.toml"
+    p.write_text('[ict]\nenabled = true\n\n[limits]\nleverage = 3\n')
+    configure.set_value(p, "state_dir", r.cfg.state_dir)
+    assert cli._ict_switch(Namespace(action="enable", ict_mode=None, ict_network=None, ict_capital=None), p,
+                           run=Systemctl()) == 0
+    assert "new starting point" in capsys.readouterr().out
+    assert not r.cfg.ict_halt_path.exists() and r.cfg.ict_restart_path.exists()
+    assert r.run(5, 0)["status"] == "ok"  # it is not halted again at once
+    start = r.book().get("start")
+    assert start["money"] == pytest.approx(money_then) and start["ts_ms"] == at(5, 0) + 30_000
+    assert not r.cfg.ict_restart_path.exists() and not r.cfg.ict_halt_path.exists()
+    assert r.book().money() == pytest.approx(money_then)
+    assert ict_book.view(r.store.db, "paper", "testnet")["money"] == pytest.approx(money_then)
+    r.store.close()
+
+
+def test_a_flatten_of_the_ict_test_that_fails_never_hides_the_daily_flattens_result(tmp_path, monkeypatch, capsys):
+    r = make(tmp_path)
+    monkeypatch.setattr(ict_book, "flatten", lambda *a, **k: (_ for _ in ()).throw(ConnectionError("down")))
+    out = cli._flatten_ict(r.cfg, r.store, "by hand")
+    err = capsys.readouterr().err
+    assert out["closed"] == 0 and "ConnectionError" in out["error"]
+    assert "daily flatten above is done" in err and "ict close" in err
+    r.store.close()
