@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -188,3 +189,26 @@ def test_installer_units_keep_the_privilege_boundary_and_uninstall_them():
     assert "InaccessiblePaths=/etc/credstore.encrypted" in wrapper
     assert "ai-news-score ai-news-paper" in installer
     assert {"ai-news-score", "ai-news-paper"}.issubset(uninstall.UNIT_KINDS)
+
+
+def test_opening_pre_release_database_adds_reference_audit_columns(tmp_path):
+    path = tmp_path / "bot.sqlite"
+    db = sqlite3.connect(path)
+    db.execute(
+        "CREATE TABLE news_book_runs (id INTEGER PRIMARY KEY, day TEXT NOT NULL UNIQUE, decision_ts REAL NOT NULL, "
+        "previous_cutoff REAL NOT NULL, prices TEXT NOT NULL, trend_targets TEXT NOT NULL, carry_targets TEXT NOT NULL, "
+        "funding_rates TEXT NOT NULL, positive_assets TEXT NOT NULL, adverse_assets TEXT NOT NULL, score_ids TEXT NOT "
+        "NULL, status TEXT NOT NULL, created_at REAL NOT NULL, finished_at REAL, error TEXT)"
+    )
+    db.execute(
+        "INSERT INTO news_book_runs(day,decision_ts,previous_cutoff,prices,trend_targets,carry_targets,funding_rates,"
+        "positive_assets,adverse_assets,score_ids,status,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("2026-12-08", 2.0, 1.0, "{}", "{}", "{}", "{}", "[]", "[]", "[]", "complete", 1.0),
+    )
+    db.commit()
+    db.close()
+    store = records.Store(path, "paper", "mainnet")
+    columns = {row[1] for row in store.db.execute("PRAGMA table_info(news_book_runs)")}
+    assert {"reference_strategy", "reference_run_id"}.issubset(columns)
+    row = store.db.execute("SELECT reference_strategy, reference_run_id FROM news_book_runs").fetchone()
+    assert row["reference_strategy"] == "mix" and row["reference_run_id"] is None
