@@ -173,7 +173,7 @@ def score_event(store, event, helper_path, workspace, runner=run_helper, now=Non
 def score_unscored(store, helper_path, workspace, runner=run_helper, now=None, limit=MAX_EVENTS_PER_RUN) -> dict:
     events = store.db.execute(
         "SELECT e.* FROM news_events e LEFT JOIN news_scores s ON s.event_id=e.id WHERE s.id IS NULL "
-        "ORDER BY e.fetched_at, e.id LIMIT ?", (int(limit),),
+        "ORDER BY e.published_at IS NULL, e.published_at DESC, e.fetched_at DESC, e.id DESC LIMIT ?", (int(limit),),
     ).fetchall()
     out = {"events": len(events), "valid": 0, "failed": 0}
     for event in events:

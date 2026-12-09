@@ -20,6 +20,8 @@ ProtectKernelTunables=true
 ProtectControlGroups=true
 InaccessiblePaths=/etc/credstore.encrypted
 ReadWritePaths=@STATE@
+ReadWritePaths="@GODSPEED@/.godspeed"
+@ASSISTANT_HOME_READ_WRITE@
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 MemoryMax=768M
 CPUQuota=50%

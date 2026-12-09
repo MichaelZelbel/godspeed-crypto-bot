@@ -32,10 +32,12 @@ def qualifying_scores(store, after_ts: float, cutoff_ts: float):
     rows = store.db.execute(
         "SELECT s.id, s.asset, s.direction, e.source FROM news_scores s "
         "JOIN news_events e ON e.id=s.event_id WHERE s.status='valid' AND s.asset IN ('BTC','ETH','SOL') "
-        "AND e.fetched_at>? AND e.fetched_at<=? AND s.scored_at<=? "
+        "AND e.published_at IS NOT NULL AND e.published_at>? AND e.published_at<=? "
+        "AND e.fetched_at>? AND e.fetched_at<=? AND s.scored_at>? AND s.scored_at<=? "
         "AND s.novelty>=? AND s.certainty>=? AND s.confidence>=? AND s.source_quality>=? "
         "AND s.horizon IN ('next_day','multi_day') ORDER BY s.id",
-        (after_ts, cutoff_ts, cutoff_ts, NOVELTY_MIN, CERTAINTY_MIN, CONFIDENCE_MIN, SOURCE_QUALITY_MIN),
+        (after_ts, cutoff_ts, after_ts, cutoff_ts, after_ts, cutoff_ts,
+         NOVELTY_MIN, CERTAINTY_MIN, CONFIDENCE_MIN, SOURCE_QUALITY_MIN),
     ).fetchall()
     grouped = {}
     for row in rows:
