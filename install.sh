@@ -185,19 +185,22 @@ main() {
   if ! id "$NAME" >/dev/null 2>&1; then
     useradd --system --user-group --home-dir "$STATE" --shell /usr/sbin/nologin "$NAME"
   fi
-  # Stop the timers while the files change (a run already started finishes on the files it loaded).
-  local k
-  for k in daily guard deadline report terms relay; do systemctl stop "$NAME-$k.timer" 2>/dev/null || true; done
+  # Stop the timers while the files change (a run already started finishes on the files it loaded). The ICT test's
+  # timer is the one the installer never switches on by itself: it is stopped like the others and started again
+  # only if it was running, so an update leaves it as it was.
+  local k ict_was_running=no
+  systemctl is-active --quiet "$NAME-ict.timer" 2>/dev/null && ict_was_running=yes
+  for k in daily guard deadline report terms relay ict; do systemctl stop "$NAME-$k.timer" 2>/dev/null || true; done
   # A run that is going on finishes (up to five minutes) before its files change; one that is still going then is
   # stopped (an interrupted daily run resumes with the decision it saved).
   local busy tries
   for tries in $(seq 1 60); do
     busy=0
-    for k in daily guard deadline report terms relay; do systemctl is-active --quiet "$NAME-$k.service" && busy=1; done
+    for k in daily guard deadline report terms relay ict; do systemctl is-active --quiet "$NAME-$k.service" && busy=1; done
     [ "$busy" -eq 0 ] && break
     sleep 5
   done
-  for k in daily guard deadline report terms relay; do systemctl stop "$NAME-$k.service" 2>/dev/null || true; done
+  for k in daily guard deadline report terms relay ict; do systemctl stop "$NAME-$k.service" 2>/dev/null || true; done
   # An attempt to give the page its address that Caddy did not take is never repeated by the relay on its own;
   # running the install line again is the one way to try it again.
   rm -f "$RELAY/page-tried.json"
@@ -262,6 +265,10 @@ main() {
   systemctl daemon-reload
   for k in daily guard deadline report terms relay; do systemctl enable --now "$NAME-$k.timer" >/dev/null 2>&1 \
     || die "Could not start the $NAME-$k timer; see: systemctl status $NAME-$k.timer"; done
+  # The ICT test's units are installed and checked above; its timer runs only where it ran before ('$NAME ict enable' starts it).
+  if [ "$ict_was_running" = yes ]; then
+    systemctl start "$NAME-ict.timer" >/dev/null 2>&1 || die "Could not start the $NAME-ict timer again; see: systemctl status $NAME-ict.timer"
+  fi
 
   # ---- check itself and do one paper run (never a live one: an update of a live bot only checks)
   local mode said_ok

@@ -6,16 +6,23 @@
 # keygen, relay, uninstall, go-live, configure and eligibility run as root: they write the encrypted key, reach
 # Godspeed, remove the program, write the confirmation file you typed, and edit the configuration. strategy (check)
 # runs as root too, so it can read a strategy file in your home folder; it only reads that file as settings.
+# "ict enable" and "ict disable" run as root too: they edit the configuration and start or stop the ICT timer.
 # chat-door (the installer's) makes the assistant's crypto-bot folder and puts its recipe where it reads recipes.
 set -eu
 CODE=@CODE@
 STATE=@STATE@
 PY="$CODE/.venv/bin/python"
+prev=""
 for a in "$@"; do
   case "$a" in
     keygen|relay|uninstall|go-live|configure|eligibility|strategy|chat-door)
       exec env PYTHONPATH="$CODE" "$PY" -m godspeed_crypto_bot.cli "$@" ;;
   esac
+  case "$prev:$a" in
+    ict:enable|ict:disable)
+      exec env PYTHONPATH="$CODE" "$PY" -m godspeed_crypto_bot.cli "$@" ;;
+  esac
+  prev="$a"
 done
 exec systemd-run --quiet --wait --pipe --collect --service-type=exec \
   -p User=@NAME@ -p Group=@NAME@ \

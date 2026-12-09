@@ -123,6 +123,39 @@ Real money is the last step, and the only one the bot cannot do for you. In orde
 6. From the next daily run real orders are placed, with positions sized from the cap you named. `halt` stops the bot;
    `flatten --yes` tries to close everything (and says what it could not).
 
+## The ICT test
+
+A second, separate test that runs beside the daily strategy and never touches it. It looks for one trading setup on
+Bitcoin and Ether, in the London and New York mornings: the market takes the previous day's high or low (the "sweep"),
+turns and closes beyond a recent swing point (the "shift"), and leaves a gap between three candles. The test enters in
+the middle of that gap, puts the stop just past the extreme of the move and the target twice as far away as the stop,
+and closes whatever is still open at 16:00 New York time. Every minute it reads the 15-minute and 1-minute candles
+and the order book from Hyperliquid's real market (always the real one, whatever network your daily book uses).
+
+It is a test with practice money: **paper only in this version**. Each fill is simulated against the real order
+book, with Hyperliquid's taker fee, so the results already include what trading would have cost. It has its own
+starting money (1,000 USDC unless you say otherwise), risks 1% of it on each trade, takes at most two trades per coin
+a day and stops for the day after losing 2%. It halts itself, closes its trades and tells you once if it falls 25%
+below its starting money, and tells you once if it fails 15 times in a row. Nothing else it does sends a message.
+`halt` stops it with everything else, and `flatten --yes` closes its open trades too.
+
+It is off until you switch it on (the installer installs its timer but never starts it, and an update leaves it as it
+was). As root:
+
+    godspeed-crypto-bot ict enable [--capital USDC]     # starts its timer: once a minute
+    godspeed-crypto-bot ict disable                     # stops the timer; its records stay
+
+The settings are the `[ict]` table of the configuration (`enabled`, `mode = "paper"`, `network`, `capital_usdc`; see
+`deploy/config.example.toml`). Real money for it is refused: `mode = "live"` with `network = "mainnet"` says "Real
+money for the ICT test is not offered in this version.", and no live mode of any kind is offered yet.
+
+Where the results show: `status` has an `ict` block; the page has a section "ICT test" (open trades, the last 20
+closed ones, wins and losses, the average result per trade in R, the net result, and the daily strategy's result over
+the same days); the weekly report has the same numbers for the week and since the start, and from 30 closed trades it
+asks the plain question whether the average result after costs is above zero. The records are in the same database
+(tables `ict_trades`, `ict_state`, `ict_equity`), apart from the daily book's, and the 15-minute candles it read are
+kept in `candles/` in the state folder.
+
 ## What the guard and the limits do
 
 - **Cap:** the strategy trades with at most `capital_cap_usdc`; money above it is ignored. Per order at most 1.4
@@ -149,6 +182,7 @@ On the server everything goes through `/usr/local/sbin/godspeed-crypto-bot`:
     godspeed-crypto-bot backtest mix|trend|carry|file:<name> [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--json]
     godspeed-crypto-bot keygen --network mainnet|testnet [--replace] | go-live | account-mode
     godspeed-crypto-bot halt [--reason R] | resume | flatten --yes [--reason R]
+    godspeed-crypto-bot ict enable [--capital USDC] | ict disable | ict run
     godspeed-crypto-bot run-daily [--allow-late] | guard | check-deadline | terms-check | terms-accept
     godspeed-crypto-bot export [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--out FILE]
     godspeed-crypto-bot page | relay | chat-door | eligibility --restricted yes|no | uninstall [--purge] [--yes]

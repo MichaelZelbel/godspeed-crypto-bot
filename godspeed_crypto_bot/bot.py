@@ -21,7 +21,7 @@ import time
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 
-from . import godspeed, outbox, page, records, safety, strategy_file
+from . import godspeed, ict_book, outbox, page, records, safety, strategy_file
 from .data import DataNotReady, build_history, day_ms
 from .execution import Executor, Leg, plan_orders
 from .keys import LiveNotAllowed, live_problems, load_agent_key
@@ -675,6 +675,7 @@ def status(cfg, store):
                                            (cfg.mode, cfg.network)).fetchone()[0],
         "guard_actions": store.db.execute("SELECT COUNT(*) FROM guard_actions WHERE mode=? AND network=?",
                                           (cfg.mode, cfg.network)).fetchone()[0],
+        "ict": ict_book.status_block(cfg, store),
     }
 
 
