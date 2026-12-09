@@ -7,6 +7,8 @@ Nothing else in the code spells either one.
 
 NAME = "godspeed-crypto-bot"
 DISPLAY_NAME = "Crypto Bot"
+REPOSITORY_URL = "https://github.com/MichaelZelbel/godspeed-crypto-bot"
+CONTACT_EMAIL = "support@ownward.studio"
 
 CONFIG_DIR = f"/etc/{NAME}"
 STATE_DIR = f"/var/lib/{NAME}"
