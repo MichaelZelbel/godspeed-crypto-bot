@@ -25,8 +25,10 @@ the whole test ran; a failure midway leaves none. There is no search over settin
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -39,6 +41,9 @@ from .names import DISPLAY_NAME
 FIRST_LINE = "A test against the past, not a forecast."
 COINS = ("BTC", "ETH")
 HOLD_OUT_DAYS = 14
+# The day the rules in ict.py were last changed after looking at results. Only days after it can honestly be called
+# "never looked at while the rules were written"; the last 14 days of any earlier period were seen during development.
+RULES_FIXED_ON = date(2026, 12, 9)
 MIN_TRADES = 30
 DEFAULT_MONEY = 1000.0
 DAY_MS = 86_400_000
@@ -81,7 +86,7 @@ def _trades_word(n) -> str:
 
 def load_candles(market, archive: CandleArchive, inst_by_coin, lo_ms: int, now_ms: int, sleep=time.sleep):
     """{coin: [Bar]} for lo_ms..now_ms from the archive, fetching only what it does not hold (before its first
-    candle, after its last) and adding that to it. Only closed candles are kept. Returns (bars, fetched counts)."""
+    candle, after its last, and the holes between) and adding that to it. Only closed candles are kept. Returns (bars, fetched counts)."""
     out, fetched = {}, {}
     for coin in COINS:
         inst = inst_by_coin[coin]
@@ -98,6 +103,13 @@ def load_candles(market, archive: CandleArchive, inst_by_coin, lo_ms: int, now_m
         if first <= newest_closed:
             rows = _patient(market.intraday_candles, inst, "15m", first, newest_closed, sleep=sleep)
             added += archive.append(coin, [r for r in rows if r.t + ict.INTERVAL_MS <= now_ms])
+        # holes inside the stored history: ask for them (the exchange still holds those inside its window)
+        stored = archive.read(coin, lo_ms, now_ms)
+        for a, b in zip(stored, stored[1:], strict=False):
+            if b.t - a.t > ict.INTERVAL_MS:
+                rows = _patient(market.intraday_candles, inst, "15m", a.t + ict.INTERVAL_MS, b.t - ict.INTERVAL_MS,
+                                sleep=sleep)
+                added += archive.append(coin, [r for r in rows if r.t + ict.INTERVAL_MS <= now_ms])
         fetched[coin] = added
         out[coin] = archive.read(coin, lo_ms, now_ms)
     return out, fetched
@@ -125,35 +137,48 @@ def _slip(coin):
     return MODEL_SLIPPAGE.get(coin, DEFAULT_SLIPPAGE)
 
 
-def simulate_variant(variant, bars, rates, instruments, money, first_ms, end_ms):
-    """Every setup of the variant in [first_ms, end_ms), taken in time order. Returns (setups, trades) where each
-    trade is a dict (see the JSON report); a setup that never filled, was refused or is still open is not a trade."""
+def _continuous(times, first_t, last_t):
+    """True when every 15-minute candle from ``first_t`` to ``last_t`` is there."""
+    return all(t in times for t in range(first_t, last_t + 1, ict.INTERVAL_MS))
+
+
+def simulate_variant(variant, bars, rates, instruments, money, first_ms, end_ms, skip_days=()):
+    """Every setup of the variant in [first_ms, end_ms), taken in time order. Returns (setups, trades, refusals,
+    data_missing): each trade is a dict (see the JSON report); a setup that never filled, was refused or is still open
+    is not a trade. ``refusals`` counts the daily limits' refusals by reason. A trade whose candles from the shift's
+    close to its exit have a hole in them is left out and counted in ``data_missing``; so are setups on ``skip_days``
+    (days with too few candles) left out."""
     found = []
     for coin in COINS:
         for s in ict.find_setups(coin, bars[coin], end_ms, variant):
-            if first_ms <= s.shift_ts + ict.INTERVAL_MS <= end_ms:
+            if first_ms <= s.shift_ts + ict.INTERVAL_MS <= end_ms and ict.ny_date(s.shift_ts) not in skip_days:
                 found.append(s)
     found.sort(key=lambda s: (s.shift_ts, s.coin, s.side))
-    entered = []
+    entered, data_missing = [], 0
+    have = {c: {b.t for b in bars[c]} for c in COINS}
     for s in found:
         out = ict.walk_trade(s, bars[s.coin])
         if out.entry_ts is not None and out.exit_ts is not None and out.status in ("won", "lost", "session_end"):
+            if not _continuous(have[s.coin], s.shift_ts + ict.INTERVAL_MS, out.exit_ts):
+                data_missing += 1
+                continue
             entered.append((s, out))
     entered.sort(key=lambda so: (so[1].entry_ts, so[0].coin, so[0].side))
     bars_by_t = {c: {b.t: b for b in bars[c]} for c in COINS}
-    taken, refused = [], 0
+    taken, refusals = [], Counter()
     for s, out in entered:
         day = ict.ny_date(out.entry_ts)
         todays = [ict.DayTrade(t["coin"], t["exit_ts"] >= out.entry_ts, 0.0 if t["exit_ts"] >= out.entry_ts else t["pnl"])
                   for t in taken if ict.ny_date(t["entry_ts"]) == day]
         book_money = money + sum(t["pnl"] for t in taken if t["exit_ts"] < out.entry_ts)
-        if ict.DayLimits().refusal(s.coin, todays, book_money) is not None:
-            refused += 1
+        why = ict.DayLimits().refusal(s.coin, todays, book_money)
+        if why is not None:
+            refusals[why] += 1
             continue
         inst = instruments[s.coin]
         size = inst.round_size(ict.size_for_risk(book_money, out.entry_price, s.stop))
         if size <= 0:
-            refused += 1
+            refusals["the trade would be too small to place"] += 1
             continue
         buy = s.side == "long"
         slip = _slip(s.coin)
@@ -172,7 +197,7 @@ def simulate_variant(variant, bars, rates, instruments, money, first_ms, end_ms)
         trade["day"] = day.isoformat()
         taken.append(trade)
     taken.sort(key=lambda t: (t["exit_ts"], t["entry_ts"]))
-    return found, taken, refused
+    return found, taken, refusals, data_missing
 
 
 def summarize(setups_count, trades, money_at_start):
@@ -231,13 +256,22 @@ def _numbers(name, s):
     return lines
 
 
+def hold_label(p):
+    """The heading of the last 14 days: "never looked at" only when every one of them came after the rules were fixed."""
+    if p["hold_out_never_looked_at"]:
+        return f"The last {HOLD_OUT_DAYS} days, never looked at while the rules were written"
+    return f"The last {HOLD_OUT_DAYS} days, kept apart from the main numbers"
+
+
 def hold_sentence(p):
+    why = ("the part never looked at while the rules were written" if p["hold_out_never_looked_at"] else
+           f"kept apart from the main numbers (the rules were fixed on {RULES_FIXED_ON}, so days up to then were "
+           "already seen while they were written)")
     if p["main_days"] <= 0:
-        return (f"The period is not longer than {HOLD_OUT_DAYS} days, so all of it is the part never looked at while the "
-                "rules were written, and there is no main period.")
-    return (f"The last {HOLD_OUT_DAYS} days ({p['hold_out_start']} to {p['end']}) are reported apart, as the part never "
-            f"looked at while the rules were written; they are not in the main period's numbers. The main period is "
-            f"{p['start']} to {p['main_end']}.")
+        return (f"The period is not longer than {HOLD_OUT_DAYS} days, so all of it is {why}, and there is no main "
+                "period.")
+    return (f"The last {HOLD_OUT_DAYS} days ({p['hold_out_start']} to {p['end']}) are reported apart, {why}; they are "
+            f"not in the main period's numbers. The main period is {p['start']} to {p['main_end']}.")
 
 
 def build_report(doc):
@@ -251,7 +285,7 @@ def build_report(doc):
     for name, v in doc["variants"].items():
         lines += [f"## {name}: {VARIANT_WORDS[name]}", "", "Main period", ""]
         lines += _numbers(name, v["main"])
-        lines += ["", f"The last {HOLD_OUT_DAYS} days, never looked at while the rules were written", ""]
+        lines += ["", hold_label(p), ""]
         lines += _numbers(name, v["hold_out"])
         lines.append("")
     a = doc["assumptions"]
@@ -270,26 +304,36 @@ def build_report(doc):
         "- It tested exactly the rules in ict.py; it did not try other settings to find better-looking ones.",
         "- A trade still open when the data ended is left out.",
     ]
+    missing = {n: v["data_missing"] for n, v in doc["variants"].items() if v["data_missing"]}
+    if missing:
+        lines.append("- Trades left out because candles were missing between their entry and their exit: "
+                     + ", ".join(f"{n} {k}" for n, k in missing.items()) + ".")
     if doc["no_funding_data"]:
         lines.append("- No funding records came back for " + ", ".join(doc["no_funding_data"]) + "; counted as no funding.")
     return "\n".join(lines) + "\n"
 
 
-def _why(first_data_ms, first_day, requested_start):
+def _why(first_data_ms, first_day, requested_start, not_tested=()):
     data_day = _ms_to_day(first_data_ms)
     base = (f"Hyperliquid keeps only the latest 5,000 candles of 15 minutes, about 52 days, and the candle archive "
             f"on this machine holds them since {data_day}; the setup also needs a whole day before the one it trades "
             "(the previous day's high and low).")
     if requested_start and requested_start > first_day:
-        return f"It starts on {requested_start}, as asked. " + base
-    return f"It starts on {first_day}, the first day with a complete day of data before it. " + base
+        text = f"It starts on {requested_start}, as asked. " + base
+    else:
+        text = f"It starts on {first_day}, the first day with a complete day of data before it. " + base
+    if not_tested:
+        text += (f" Not tested: {len(not_tested)} {'day' if len(not_tested) == 1 else 'days'} with fewer than "
+                 f"{ict.MIN_DAY_CANDLES} of {ict.CANDLES_PER_DAY} candles in BTC or ETH ("
+                 + ", ".join(d.isoformat() for d in not_tested) + "); no setup was looked for on them.")
+    return text
 
 
 def run(cfg, start=None, end=None, money=DEFAULT_MONEY, market=None, now_ms=None, out_dir=None, name=None,
         sleep=time.sleep, archive=None):
     """Test the ICT setup and write its report. Returns (markdown path, json path, markdown text). ``start`` and ``end``
     are New York days; the default end is the last complete New York day."""
-    if not (isinstance(money, (int, float)) and money > 0):
+    if not (isinstance(money, (int, float)) and math.isfinite(money) and money > 0):
         raise BacktestError("The money must be a positive number of USDC.")
     now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     last_day = ict.ny_date(now_ms) - timedelta(days=1)
@@ -311,9 +355,10 @@ def run(cfg, start=None, end=None, money=DEFAULT_MONEY, market=None, now_ms=None
         bars, fetched = load_candles(market, archive, inst_by_coin, lo_ms, now_ms, sleep=sleep)
         if not all(bars[c] for c in COINS):
             raise BacktestError("Hyperliquid gave no 15-minute candles for BTC or ETH; no report was written.")
-        first_data_ms = max(bars[c][0].t for c in COINS)
+        # where the saved history really begins (the archive's first candle, not the one the period needs)
+        first_data_ms = max(archive.read(c)[0].t for c in COINS)
         # the first day with a complete day before it, in both coins
-        first_day = _ms_to_day(first_data_ms)
+        first_day = _ms_to_day(max(bars[c][0].t for c in COINS))
         while any(ict.previous_day_levels(bars[c], first_day) is None for c in COINS):
             first_day += timedelta(days=1)
             if first_day > end_day:
@@ -336,13 +381,21 @@ def run(cfg, start=None, end=None, money=DEFAULT_MONEY, market=None, now_ms=None
                             "Try again in a few minutes.") from None
 
     days = (end_day - period_start).days + 1
+    counts = {c: {} for c in COINS}
+    for c in COINS:
+        for b in bars[c]:
+            d = ict.ny_date(b.t)
+            counts[c][d] = counts[c].get(d, 0) + 1
+    all_days = [period_start + timedelta(days=i) for i in range(days)]
+    not_tested = [d for d in all_days if any(counts[c].get(d, 0) < ict.MIN_DAY_CANDLES for c in COINS)]
     hold_start = max(period_start, end_day - timedelta(days=HOLD_OUT_DAYS - 1))
     main_end = hold_start - timedelta(days=1)
     first_ms, end_ms = _ny_midnight(period_start), _ny_midnight(end_day + timedelta(days=1))
     hold_ms = _ny_midnight(hold_start)
     variants = {}
     for variant in ict.VARIANTS:
-        setups, trades, refused = simulate_variant(variant, bars, rates, inst_by_coin, float(money), first_ms, end_ms)
+        setups, trades, refusals, missing = simulate_variant(variant, bars, rates, inst_by_coin, float(money), first_ms,
+                                                             end_ms, set(not_tested))
         main_t = [t for t in trades if t["entry_ts"] < hold_ms]
         hold_t = [t for t in trades if t["entry_ts"] >= hold_ms]
         main_pnl = sum(t["pnl"] for t in main_t)
@@ -350,14 +403,17 @@ def run(cfg, start=None, end=None, money=DEFAULT_MONEY, market=None, now_ms=None
             "main": summarize(sum(1 for s in setups if s.shift_ts + ict.INTERVAL_MS < hold_ms), main_t, float(money)),
             "hold_out": summarize(sum(1 for s in setups if s.shift_ts + ict.INTERVAL_MS >= hold_ms), hold_t,
                                   float(money) + main_pnl),
-            "refused_by_limits": refused, "trades": trades,
+            "refused_by_limits": sum(refusals.values()), "refusals": dict(refusals), "data_missing": missing,
+            "trades": trades,
         }
     doc = {
         "first_line": FIRST_LINE, "coins": list(COINS), "money": float(money),
         "period": {"start": period_start.isoformat(), "end": end_day.isoformat(), "days": days,
                    "main_end": main_end.isoformat(), "main_days": (main_end - period_start).days + 1,
                    "hold_out_start": hold_start.isoformat(), "hold_out_days": (end_day - hold_start).days + 1,
-                   "why": _why(first_data_ms, first_day, start)},
+                   "hold_out_never_looked_at": hold_start > RULES_FIXED_ON, "rules_fixed_on": RULES_FIXED_ON.isoformat(),
+                   "days_not_tested": [d.isoformat() for d in not_tested],
+                   "why": _why(first_data_ms, first_day, start, not_tested)},
         "variants": variants,
         "assumptions": {"taker_fee": PERP_FEE, "slippage": {**MODEL_SLIPPAGE, "other": DEFAULT_SLIPPAGE},
                         "risk_share": 0.01, "max_gross": 3.0,

@@ -107,6 +107,11 @@ def test_recorded_responses_give_a_known_report_for_all_three_variants(tmp_path,
     assert p["hold_out_days"] == 14 and p["hold_out_start"] == (last_day - timedelta(days=13)).isoformat()
     assert p["main_end"] == (last_day - timedelta(days=14)).isoformat()
     assert p["main_days"] + p["hold_out_days"] == p["days"]
+    # the recording was made after the rules were fixed, but its days before 2026-12-09 were seen: no "never looked at"
+    assert p["hold_out_never_looked_at"] == (last_day - timedelta(days=13) > backtest_ict.RULES_FIXED_ON)
+    assert p["rules_fixed_on"] == "2026-12-09"
+    assert ("never looked at" in text) == p["hold_out_never_looked_at"]
+    assert "kept apart from the main numbers" in text or p["hold_out_never_looked_at"]
 
     hold_ms = ict._ny_ms(last_day - timedelta(days=13), 0)
     for name, v in doc["variants"].items():
@@ -116,8 +121,11 @@ def test_recorded_responses_give_a_known_report_for_all_three_variants(tmp_path,
         assert v["main"]["trades"] + v["hold_out"]["trades"] == len(trades)
         assert v["main"]["net_usdc"] + v["hold_out"]["net_usdc"] == pytest.approx(sum(t["pnl"] for t in trades))
         # the setups are exactly what ict.find_setups finds, and every trade came from one of them
-        found = sum(len(ict.find_setups(c, bars[c], ict._ny_ms(last_day + timedelta(days=1), 0), name)) for c in bars)
-        assert v["main"]["setups"] + v["hold_out"]["setups"] <= found
+        lo, hi = ict._ny_ms(first_day, 0), ict._ny_ms(last_day + timedelta(days=1), 0)
+        skipped = set(p["days_not_tested"])
+        found = sum(1 for c in bars for s in ict.find_setups(c, bars[c], hi, name)
+                    if lo <= s.shift_ts + STEP <= hi and ict.ny_date(s.shift_ts).isoformat() not in skipped)
+        assert v["main"]["setups"] + v["hold_out"]["setups"] == found
         for t in trades:
             sgn = 1 if t["side"] == "long" else -1
             fees = t["size"] * (t["entry_px"] + t["exit_px"]) * PERP_FEE
@@ -144,10 +152,9 @@ KNOWN = {  # (main trades, hold-out trades, main net USDC, hold-out net USDC) of
 # ---- costs, checked on a hand-built trade
 
 
-def hand_built(overrides):
-    bars, _ = build(WED, overrides)
-    flat = {i: (1005, 1006, 1004, 1005) for i in range(0, 44)}
-    eth, _ = build(WED, flat)
+def hand_built(overrides, n=96):
+    bars, _ = build(WED, overrides, n=n)
+    eth, _ = build(WED, {i: (1005, 1006, 1004, 1005) for i in range(n)}, n=n)
     to_rows = lambda bs: [raw(b.t, b.open, b.high, b.low, b.close) for b in bs]  # noqa: E731
     return {"BTC": to_rows(bars), "ETH": to_rows(eth)}
 
@@ -329,3 +336,140 @@ def test_the_command_runs_backtest_ict_and_other_arguments_are_unchanged(tmp_pat
     # another strategy does not take --money
     assert cli.main(["--state-dir", state, "--mode", "paper", "backtest", "trend", "--money", "5"]) == 1
     assert "only for the ict test" in capsys.readouterr().err
+
+
+def test_the_never_looked_at_wording_is_used_only_for_days_after_the_rules_were_fixed(tmp_path, monkeypatch):
+    market, _ = market_from(hand_built(WIN))
+    now = ny_ms(WED + timedelta(days=1), 1)
+    _md, js, text = run(tmp_path / "a", market, now)
+    p = json.loads(js.read_text(encoding="utf-8"))["period"]
+    assert p["hold_out_never_looked_at"] is False and "never looked at" not in text
+    assert "kept apart from the main numbers" in text
+    monkeypatch.setattr(backtest_ict, "RULES_FIXED_ON", WED - timedelta(days=1))
+    _md, js, text = run(tmp_path / "b", market, now)
+    p = json.loads(js.read_text(encoding="utf-8"))["period"]
+    assert p["hold_out_never_looked_at"] is True and "never looked at while the rules were written" in text
+
+
+def test_money_must_be_a_finite_positive_number(tmp_path):
+    market, _ = market_from(hand_built(WIN))
+    for bad in (float("inf"), float("nan"), -1, 0):
+        with pytest.raises(backtest.BacktestError, match="positive"):
+            run(tmp_path, market, ny_ms(WED + timedelta(days=1), 1), money=bad)
+
+
+# ---- a hole in the candles
+
+
+def full_day_rows(overrides, drop=()):
+    return {c: [r for r in rs if r["t"] not in drop] for c, rs in hand_built(overrides).items()}
+
+
+def test_a_trade_walked_across_a_hole_in_the_candles_is_left_out_and_counted(tmp_path):
+    now = ny_ms(WED + timedelta(days=1), 1)
+    midnight = ny_ms(WED)
+    # whole: the target is reached on candle 20 and the trade is taken
+    whole, _ = market_from(full_day_rows(WIN))
+    _md, js, _t = run(tmp_path / "whole", whole, now)
+    ok = json.loads(js.read_text(encoding="utf-8"))["variants"]["ict"]
+    assert [t["status"] for t in ok["trades"]] == ["won"] and ok["data_missing"] == 0
+    # candle 20, the one that reached the target, is missing: without a check the walk would carry on to 16:00
+    holed, _ = market_from(full_day_rows(WIN, drop={midnight + 20 * STEP}))
+    _md, js, text = run(tmp_path / "holed", holed, now)
+    doc = json.loads(js.read_text(encoding="utf-8"))
+    assert doc["period"]["days_not_tested"] == []  # 95 of 96 candles: the day itself is still tested
+    v = doc["variants"]["ict"]
+    assert v["trades"] == [] and v["data_missing"] == 1
+    assert "Trades left out because candles were missing between their entry and their exit: ict 1" in text
+
+
+def test_days_with_too_few_candles_are_listed_as_not_tested_and_get_no_setups(tmp_path):
+    rows = hand_built(WIN, 50)  # a day of 50 candles: the hole is the rest of the day
+    market, _ = market_from(rows)
+    _md, js, text = run(tmp_path, market, ny_ms(WED + timedelta(days=1), 1))
+    doc = json.loads(js.read_text(encoding="utf-8"))
+    assert doc["period"]["days_not_tested"] == [WED.isoformat()]
+    assert f"Not tested: 1 day with fewer than 90 of 96 candles in BTC or ETH ({WED.isoformat()})" in doc["period"]["why"]
+    assert doc["period"]["why"] in text
+    assert all(v["trades"] == [] and v["main"]["setups"] + v["hold_out"]["setups"] == 0
+               for v in doc["variants"].values())
+
+
+def test_inner_holes_the_exchange_still_holds_are_fetched_into_the_archive(tmp_path):
+    rows = full_day_rows(WIN)
+    gone = ny_ms(WED) + 20 * STEP
+    archive = CandleArchive(tmp_path / "state")
+    archive.append("BTC", [ict.Bar(r["t"], 1, 1, 1, 1) for r in rows["BTC"] if r["t"] != gone])
+    archive.append("ETH", [ict.Bar(r["t"], 1, 1, 1, 1) for r in rows["ETH"]])
+    market, info = market_from(rows)  # the exchange holds everything
+    run(tmp_path, market, ny_ms(WED + timedelta(days=1), 1), start=WED)
+    assert [r.t for r in archive.read("BTC")] == [r["t"] for r in rows["BTC"]]
+    assert ("candles", "BTC", gone, gone) in info.calls
+
+
+# ---- a short trade, and each daily limit
+
+
+def test_a_winning_short_trade_pays_slippage_fees_and_funding_the_other_way_round(tmp_path):
+    from .test_ict import mirrored
+
+    candles = hand_built(mirrored(WIN))
+    at_five = ny_ms(WED, 5)
+    funding = {"BTC": [{"coin": "BTC", "time": at_five + 12, "fundingRate": "0.0001", "premium": "0"}], "ETH": []}
+    market, _ = market_from(candles, funding)
+    _md, js, _t = run(tmp_path, market, ny_ms(WED + timedelta(days=1), 1), money=1000)
+    trades = json.loads(js.read_text(encoding="utf-8"))["variants"]["ict"]["trades"]
+    assert len(trades) == 1
+    t = trades[0]
+    entry, stop = 2010 - 1004.5, (2010 - 999) * 1.0005
+    target = entry - 2 * (stop - entry)
+    size = market.instruments()[("BTC", "perp")].round_size(ict.size_for_risk(1000, entry, stop))
+    slip = 2e-4
+    entry_px, exit_px = entry * (1 - slip), target * (1 + slip)  # sells the entry, buys back the exit
+    fees = size * (entry_px + exit_px) * 4.5e-4
+    funding_paid = -size * (2010 - 1006) * 0.0001  # a short receives when the rate is positive; mark = candle open
+    assert t["side"] == "short" and t["status"] == "won" and t["size"] == size and t["r_before_costs"] == 2.0
+    assert t["entry_px"] == pytest.approx(entry_px) and t["exit_px"] == pytest.approx(exit_px)
+    assert t["fees"] == pytest.approx(fees) and t["funding"] == pytest.approx(funding_paid) and t["funding"] < 0
+    expected = (entry_px - exit_px) * size - fees - funding_paid
+    assert t["pnl"] == pytest.approx(expected)
+    assert t["r_after_costs"] == pytest.approx(expected / (size * (stop - entry)))
+
+
+class Inst:
+    @staticmethod
+    def round_size(x):
+        return round(x, 3)
+
+
+def scripted(monkeypatch, plan):
+    """Run simulate_variant over flat candles with these setups: plan is [(coin, entry_hour, exit_hour, status)], each a
+    long from 100 with its stop at 99 and its target at 102."""
+    midnight = ny_ms(WED)
+    bars = {c: [ict.Bar(midnight + i * STEP, 100, 101, 99.5, 100) for i in range(96)] for c in ("BTC", "ETH")}
+    outcomes, setups = {}, []
+    for k, (coin, a, b, status) in enumerate(plan):
+        shift = midnight + (a * 4 - 2) * STEP
+        s = ict.Setup(coin, "long", "ict", None, shift, None, 100.0, 99.0, 102.0, shift + 5 * STEP, ny_ms(WED, 16), None)
+        exit_px = 102.0 if status == "won" else 99.0
+        outcomes[(coin, shift)] = ict.TradeOutcome(status, midnight + a * 4 * STEP, 100.0, midnight + b * 4 * STEP,
+                                                   exit_px, 2.0 if status == "won" else -1.0)
+        setups.append(s)
+    monkeypatch.setattr(ict, "find_setups", lambda coin, bs, now, variant="ict": [s for s in setups if s.coin == coin])
+    monkeypatch.setattr(ict, "walk_trade", lambda s, cs: outcomes[(s.coin, s.shift_ts)])
+    insts = {"BTC": Inst, "ETH": Inst}
+    rates = {"BTC": [], "ETH": []}
+    return backtest_ict.simulate_variant("ict", bars, rates, insts, 1000.0, midnight, midnight + 96 * STEP)
+
+
+def test_each_daily_limit_refuses_a_trade_and_it_is_counted(monkeypatch):
+    # a trade in the coin is already open
+    _f, taken, refusals, _m = scripted(monkeypatch, [("BTC", 8, 12, "won"), ("BTC", 10, 11, "won")])
+    assert len(taken) == 1 and dict(refusals) == {"a trade in this coin is already open": 1}
+    # two trades in the coin already that day
+    _f, taken, refusals, _m = scripted(monkeypatch, [("BTC", 6, 7, "won"), ("BTC", 8, 9, "won"), ("BTC", 10, 11, "won")])
+    assert len(taken) == 2 and dict(refusals) == {"this coin already had its trades for the day": 1}
+    # the day's loss reached 2% of the money, so another coin's trade is refused too
+    _f, taken, refusals, _m = scripted(monkeypatch, [("BTC", 6, 7, "lost"), ("ETH", 8, 9, "lost"), ("ETH", 10, 11, "won")])
+    assert len(taken) == 2 and dict(refusals) == {"the day's loss limit is reached": 1}
+    assert sum(t["pnl"] for t in taken) <= -20
