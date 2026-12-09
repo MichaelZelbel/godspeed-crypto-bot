@@ -262,9 +262,45 @@ CREATE TABLE IF NOT EXISTS ict_trades (
     r_result REAL,
     venue_entry TEXT,
     venue_exit TEXT,
+    practice_open REAL,
+    practice_entry_ts INTEGER,
+    practice_entry_size REAL,
+    practice_entry_px REAL,
+    practice_entry_fee REAL,
+    practice_exit_ts INTEGER,
+    practice_exit_size REAL,
+    practice_exit_px REAL,
+    practice_exit_fee REAL,
+    practice_funding REAL,
+    practice_pnl_usdc REAL,
+    practice_synced INTEGER NOT NULL DEFAULT 0,
+    practice_note TEXT,
+    stop_cloid TEXT,
+    stop_oid INTEGER,
+    stop_px REAL,
+    stop_state TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     UNIQUE(mode, network, coin, side, variant, shift_ts)
+);
+CREATE TABLE IF NOT EXISTS ict_orders (
+    id INTEGER PRIMARY KEY,
+    trade_id INTEGER NOT NULL,
+    ts REAL NOT NULL,
+    purpose TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    cloid TEXT NOT NULL,
+    side TEXT NOT NULL,
+    size REAL NOT NULL,
+    limit_px REAL,
+    mid REAL,
+    status TEXT NOT NULL,
+    filled REAL,
+    avg_px REAL,
+    oid INTEGER,
+    error TEXT,
+    raw TEXT,
+    UNIQUE(cloid)
 );
 CREATE TABLE IF NOT EXISTS ict_state (
     mode TEXT NOT NULL,
@@ -288,6 +324,16 @@ CREATE VIEW IF NOT EXISTS skipped_orders AS
 """
 
 
+ICT_PRACTICE_COLUMNS = (
+    ("practice_open", "REAL"), ("practice_entry_ts", "INTEGER"), ("practice_entry_size", "REAL"),
+    ("practice_entry_px", "REAL"), ("practice_entry_fee", "REAL"), ("practice_exit_ts", "INTEGER"),
+    ("practice_exit_size", "REAL"), ("practice_exit_px", "REAL"), ("practice_exit_fee", "REAL"),
+    ("practice_funding", "REAL"), ("practice_pnl_usdc", "REAL"), ("practice_synced", "INTEGER NOT NULL DEFAULT 0"),
+    ("practice_note", "TEXT"), ("stop_cloid", "TEXT"), ("stop_oid", "INTEGER"), ("stop_px", "REAL"),
+    ("stop_state", "TEXT"),
+)
+
+
 class Store:
     def __init__(self, path, mode, network):
         self.path = Path(path)
@@ -298,6 +344,10 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        have = {r[1] for r in self.db.execute("PRAGMA table_info(ict_trades)")}
+        for col, kind in ICT_PRACTICE_COLUMNS:  # an ICT book from before it could trade the practice exchange
+            if col not in have:
+                self.db.execute(f"ALTER TABLE ict_trades ADD COLUMN {col} {kind}")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(alerts)")}
         for col in ("mode", "network"):  # alerts recorded before 2026-10-17 carry neither
             if col not in cols:
