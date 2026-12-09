@@ -265,8 +265,8 @@ def hold_label(p):
 
 def hold_sentence(p):
     why = ("the part never looked at while the rules were written" if p["hold_out_never_looked_at"] else
-           f"kept apart from the main numbers (the rules were fixed on {RULES_FIXED_ON}, so days up to then were "
-           "already seen while they were written)")
+           f"not called unseen, because the rules were fixed on {RULES_FIXED_ON} and days up to then were already "
+           "seen while they were written")
     if p["main_days"] <= 0:
         return (f"The period is not longer than {HOLD_OUT_DAYS} days, so all of it is {why}, and there is no main "
                 "period.")
