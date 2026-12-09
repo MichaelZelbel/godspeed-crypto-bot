@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import (
     backtest,
+    backtest_ict,
     bot,
     chat_door,
     config,
@@ -341,10 +342,11 @@ def main(argv=None):
     p.add_argument("file", help="the strategy file (TOML)")
     p.add_argument("--json", action="store_true", help="print the result as JSON")
     p = sub.add_parser("backtest", help="test a strategy against Hyperliquid's past prices (public data only, no key)")
-    p.add_argument("strategy", metavar="mix|trend|carry|file:<name>")
+    p.add_argument("strategy", metavar="mix|trend|carry|file:<name>|ict")
     p.add_argument("--start", type=date.fromisoformat, help="first day to test (default: the earliest possible)")
     p.add_argument("--end", type=date.fromisoformat, help="last day to test (default: yesterday, the last closed day)")
     p.add_argument("--json", action="store_true", help="print the JSON report instead of the Markdown one")
+    p.add_argument("--money", type=float, help="ict only: the money the test starts with, in USDC (default 1000)")
     p.add_argument("--out-name", type=_report_name, help=argparse.SUPPRESS)  # the chat door's own name for the report
     p = sub.add_parser("chat-door", help="root: make the assistant's crypto-bot folder and put its recipe in place")
     p.add_argument("--version", default="", help="the release being installed (kept with the recipe)")
@@ -390,7 +392,13 @@ def main(argv=None):
         if args.command == "backtest":  # public data only: no records, no venue, no key
             cfg = config.load(args.config, mode=args.mode, network=args.network, state_dir=args.state_dir)
             try:
-                md, js, text = backtest.run(cfg, args.strategy, args.start, args.end, name=args.out_name)
+                if args.strategy == "ict":  # the ICT setup and its two variants (backtest_ict.py)
+                    md, js, text = backtest_ict.run(cfg, args.start, args.end, 1000.0 if args.money is None else args.money,
+                                                    name=args.out_name)
+                elif args.money is not None:
+                    raise backtest.BacktestError("--money is only for the ict test.")
+                else:
+                    md, js, text = backtest.run(cfg, args.strategy, args.start, args.end, name=args.out_name)
             except backtest.BacktestError as exc:
                 print(f"{names.NAME}: {exc}", file=sys.stderr)
                 return 1
