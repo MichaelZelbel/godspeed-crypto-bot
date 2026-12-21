@@ -124,8 +124,12 @@ main() {
   # loads Hermes on the host and additionally needs the home named by Godspeed's verified descriptor.
   if [ ! -r "$godspeed/.godspeed/model-host.json" ] || [ ! -f "$godspeed/compose.yaml" ]; then
     [ -r "$assistant_descriptor" ] || die "Godspeed Mission Control at $godspeed has no verified assistant descriptor; repair or update Godspeed, then run this line again."
-    command -v node >/dev/null 2>&1 || die "Node.js is needed to read Godspeed Mission Control's verified assistant; install it, then run this line again."
-    assistant_home="$(node -e 'const fs=require("fs"),d=JSON.parse(fs.readFileSync(process.argv[1],"utf8").replace(/^﻿/,""));if(d.verified!==true||typeof d.home!=="string"||!d.home)process.exit(2);process.stdout.write(d.home)' "$assistant_descriptor" 2>/dev/null)" \
+    # Read with sed, not Node: a native Godspeed server keeps its own Node that is not on the command path
+    # (the same reason the coach add-on looks for one), so "node" is not there for this installer.
+    if grep -Eq '"verified"[[:space:]]*:[[:space:]]*true' "$assistant_descriptor" 2>/dev/null; then
+      assistant_home="$(sed -n 's/.*"home"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$assistant_descriptor" 2>/dev/null | head -n 1 | sed 's#\\/#/#g')"
+    fi
+    [ -n "$assistant_home" ] \
       || die "Godspeed Mission Control at $godspeed has not verified its assistant; repair or update Godspeed, then run this line again."
     case "$assistant_home" in
       /*) ;;
