@@ -193,7 +193,7 @@ def test_installer_units_keep_the_privilege_boundary_and_uninstall_them():
     assert "@ASSISTANT_HOME_TRANSIENT@" in wrapper
     assert 's|@GODSPEED@|$godspeed|g' in installer
     assert "assistant_service_write" in installer and "assistant_transient_write" in installer
-    assert ".godspeed/assistant.json" in installer and "d.verified" in installer
+    assert ".godspeed/assistant.json" in installer and '"verified"[[:space:]]*:[[:space:]]*true' in installer and "command -v node" not in installer
     assert "ai-news-score ai-news-paper" in installer
     assert {"ai-news-score", "ai-news-paper"}.issubset(uninstall.UNIT_KINDS)
 
