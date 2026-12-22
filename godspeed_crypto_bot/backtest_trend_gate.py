@@ -118,16 +118,33 @@ def analyse(days, closes, funding, money, start=None, end=None):
                 w = tg.walk(days[: b + 1], cut, on[: b + 1], fnd, a, money, costs, hold=hold)
                 res[(cname, who)] = (w, tg.stats(w))
         have = sorted(d for c in tg.COINS for d, v in funding[c].items() if lo <= d <= hi and v[1])
+        # per coin, the days after the start that have no funding record: those before the coin's records begin are
+        # "before the history", those after its first record in the period are gaps (charged nothing, and counted)
+        before, gaps = 0, 0
+        for c in tg.COINS:
+            mine = sorted(d for d, v in funding[c].items() if v[1])
+            first_rec = next((d for d in mine if d >= lo), None)
+            for k in range(1, (hi - lo).days + 1):
+                d = lo + timedelta(days=k)
+                if not (funding[c].get(d) or (0, 0))[1]:
+                    if first_rec is None or d < first_rec:
+                        before += 1
+                    else:
+                        gaps += 1
         out.append({"key": key, "label": label, "empty": False, "start": lo, "end": hi, "res": res,
-                    "funding_from": have[0] if have else None,
+                    "funding_from": have[0] if have else None, "funding_gaps": gaps, "funding_before": before,
                     "funding_days": len({d for d in have}), "days": (hi - lo).days})
     return {"first_traded": None, "periods": out, "first_possible": first_day, "last": last_day, "gates": gates}
 
 
-def _verdict(periods):
+def _verdict(periods, last):
     unseen = next(p for p in periods if p["key"] == "unseen")
     if unseen["empty"]:
-        return None, ("The history gate could not be judged: there are no days from 2023-09-01 in this test.")
+        return None, ("This run is not the history gate: there are no days from 2023-09-01 in it.")
+    if unseen["start"] != UNSEEN_START or unseen["end"] != last:
+        return None, (f"This run is not the history gate: the gate is judged only on the whole stretch from "
+                      f"{UNSEEN_START} to the last closed day ({last}), and this run's second period is "
+                      f"{unseen['start']} to {unseen['end']}.")
     r, h = unseen["res"][("bot", "rule")][1], unseen["res"][("bot", "hold")][1]
     better_sharpe = r.sharpe is not None and h.sharpe is not None and r.sharpe > h.sharpe
     better_fall = r.worst_fall > h.worst_fall
@@ -155,15 +172,19 @@ def _summary_line(p, cname="bot"):
 def _funding_note(p):
     if p["funding_from"] is None:
         return "funding history missing for this whole period (Hyperliquid's starts in 2023), so no funding is counted"
-    if p["funding_from"] > p["start"]:
-        return (f"funding is counted from {p['funding_from']}, when Hyperliquid's funding history begins; the days "
-                "before it have none, so no funding is counted for them")
-    return "funding counted on every day a position was held"
+    note = ("funding counted on every day a position was held" if not p["funding_before"] else
+            f"funding is counted from {p['funding_from']}, when Hyperliquid's funding history begins; the days "
+            "before it have none, so no funding is counted for them")
+    if p["funding_gaps"]:
+        note += (f"; {p['funding_gaps']} coin-days inside the period have no funding record and are charged nothing")
+    elif not p["funding_before"]:
+        note += ": funding complete, no day missing"
+    return note
 
 
 def build_report(a, money, today):
     periods = a["periods"]
-    ok, gate_line = _verdict(periods)
+    ok, gate_line = _verdict(periods, a["last"])
     lines = [FIRST_LINE, "", "# Trend gate against Hyperliquid's past prices", "",
              "The rule, fixed before any result: hold the crypto market (BTC and ETH, weighted by their value) only "
              "when its 28-day return is in the top third of all 28-day returns seen so far, hold each purchase 5 days "
@@ -203,8 +224,8 @@ def build_report(a, money, today):
               "each close; the Sharpe ratio uses daily returns times the square root of 365, no interest on cash.",
               f"- The bot's costs: a fee of {PERP_FEE * 100:g}% on perpetuals and slippage of "
               f"{MODEL_SLIPPAGE['BTC'] * 100:g}% on BTC and ETH, on every amount traded; the funding Hyperliquid "
-              "charged or paid on long positions. Only the amount that changes is traded, so a purchase held on "
-              "needs no trade.",
+              "charged or paid on long positions. A tranche that stays invested trades nothing, so a purchase held on "
+              "needs no trade; only the change in what is held is traded.",
               "- Share of days invested is the average share of the money in the market over the days, so 100% means "
               "always fully invested.",
               (f"- Hyperliquid's daily candles begin on 2020-08-19 but BTC and ETH first traded there on "
@@ -221,14 +242,15 @@ def build_report(a, money, today):
                     "supply_read_on": tg.SUPPLY_READ_ON, "supply_source": tg.SUPPLY_SOURCE},
            "first_traded_day": a["first_traded"].isoformat() if a.get("first_traded") else None,
            "first_possible_day": a["first_possible"].isoformat(), "last_day": a["last"].isoformat(),
-           "history_gate": {"passed": ok, "line": gate_line}, "periods": {}}
+           "history_gate": {"passed": ok, "judged": ok is not None, "line": gate_line}, "periods": {}}
     for p in periods:
         if p["empty"]:
             doc["periods"][p["key"]] = {"label": p["label"], "empty": True}
             continue
         entry = {"label": p["label"], "start": p["start"].isoformat(), "end": p["end"].isoformat(),
                  "days": p["days"], "funding_from": p["funding_from"].isoformat() if p["funding_from"] else None,
-                 "funding_note": _funding_note(p)}
+                 "funding_note": _funding_note(p), "funding_missing_days": p["funding_gaps"],
+                 "funding_days_before_history": p["funding_before"]}
         for cname in ("bot", "paper_cost"):
             entry[cname] = {"rule": _stat_doc(p["res"][(cname, "rule")][1]),
                             "hold": _stat_doc(p["res"][(cname, "hold")][1])}
@@ -272,7 +294,10 @@ def run(cfg, start=None, end=None, money=DEFAULT_MONEY, market=None, today=None,
     a = analyse(days, closes, funding, float(money), start, end)
     a['first_traded'] = first_traded
     text, doc = build_report(a, float(money), today)
-    base = folder / (name or f"trend-gate-{a['first_possible']}-to-{a['last'] if not end else min(end, a['last'])}")
+    shown = [p for p in a["periods"] if not p["empty"]]
+    if not shown:
+        raise BacktestError("There are no days to test in the period asked for; no report was written.")
+    base = folder / (name or f"trend-gate-{shown[0]['start']}-to-{shown[-1]['end']}-{float(money):g}usdc")
     done = []
     for path, body in ((base.with_suffix(".json"), json.dumps(doc, indent=1)), (base.with_suffix(".md"), text)):
         path.parent.mkdir(parents=True, exist_ok=True)

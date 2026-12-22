@@ -8,7 +8,8 @@ time-series momentum on the crypto market portfolio, long-only, look-back 28 day
 - after each daily close d, r28(d) = index(d) / index(d - 28) - 1, the index being the sum of supply times close;
 - the rank of r28(d) is its position among every r28 from the first day of the history through d, never a later day;
 - the gate is on when that rank is at least 2/3, and off while fewer than 365 values exist;
-- five overlapping tranches of one fifth each: every day the oldest tranche is re-decided (long the market at that
+- five overlapping tranches of one fifth each, money in each tranche walked by ``walk`` below (the one model: its
+  per-day tranche state is the only way to get the positions); every day the oldest tranche is re-decided (long the market at that
   day's weights when the gate is on, cash when it is off) and then held five days. Never short, never borrowed money.
 
 Nothing here can be set to another look-back, holding period, tercile, minimum or pair of coins: they are constants.
@@ -93,25 +94,6 @@ def gate_series(index):
     return out
 
 
-def exposure_series(gate_on):
-    """Share of the money long after each day's decision, with five overlapping tranches of 1/5 starting in cash.
-
-    ``gate_on``: the gate for each day, the first being the day the tranches start. Always in [0, 1]."""
-    tranches, out = [False] * HOLD_DAYS, []
-    for k, on in enumerate(gate_on):
-        tranches[k % HOLD_DAYS] = bool(on)
-        out.append(sum(tranches) / HOLD_DAYS)
-    return out
-
-
-def target_positions(equity, exposure, closes):
-    """The positions for this equity and exposure at these closes: coin -> (notional, quantity)."""
-    if not 0 <= exposure <= 1:
-        raise TrendGateError("The exposure must be between 0 and 1.")
-    w = weights(closes)
-    return {c: (equity * exposure * w[c], equity * exposure * w[c] / closes[c]) for c in COINS}
-
-
 # ---- costs
 
 
@@ -140,13 +122,21 @@ class Walk:
     """A day-by-day result. ``days[0]`` is the start day (money in, nothing earned yet)."""
 
     days: list
-    equity: list
-    exposure: list  # share of the money in the market after each day's decision
+    equity: list  # the money after each day's decision, the first being the start day's, after its trades
+    exposure: list  # share of the money in the market after each day's decision (never clamped)
+    money: float = 0.0  # the starting money, before the first day's trades; results are measured from it
+    tranches: list = field(default_factory=list)  # per day: ((cash, {coin: quantity}), ...) of the five tranches
+    closes: list = field(default_factory=list)  # per day: {coin: close}
     fees: float = 0.0
     slippage: float = 0.0
     funding: float = 0.0  # net: positive is received
     traded: float = 0.0
     funding_days: int = 0  # days of the walk on which a position had funding records
+
+    def targets(self, k):
+        """The positions held after day k's decision, at day k's close: coin -> (quantity, notional)."""
+        qty = {c: sum(t[1][c] for t in self.tranches[k]) for c in COINS}
+        return {c: (qty[c], qty[c] * self.closes[k][c]) for c in COINS}
 
 
 def _funding_for(funding, coin, day):
@@ -168,7 +158,7 @@ def walk(days, close, gate_on, funding, start, money, costs, hold=False):
         raise TrendGateError("There is nothing to walk.")
     cash = [money / HOLD_DAYS] * HOLD_DAYS
     qty = [dict.fromkeys(COINS, 0.0) for _ in range(HOLD_DAYS)]
-    out = Walk([days[start]], [money], [0.0])
+    out = Walk([days[start]], [money], [0.0], money)
     worst_rate = max(costs.rate(c) for c in COINS)
 
     def trade(j, target_qty, px):
@@ -182,6 +172,8 @@ def walk(days, close, gate_on, funding, start, money, costs, hold=False):
             qty[j][c] = target_qty[c]
 
     def decide(j, px, on):
+        if on and any(qty[j][c] > 0 for c in COINS):
+            return  # a tranche that stays long trades nothing: fixed quantities keep the weights
         value = cash[j] + sum(qty[j][c] * px[c] for c in COINS)
         if on:
             w = weights(px)
@@ -198,6 +190,7 @@ def walk(days, close, gate_on, funding, start, money, costs, hold=False):
         decide(0, px0, bool(gate_on[start]))
     out.equity[0] = sum(cash[j] + sum(qty[j][c] * px0[c] for c in COINS) for j in range(HOLD_DAYS))
     out.exposure[0] = _exposed(qty, px0, out.equity[0])
+    _snap(out, cash, qty, px0)
     for k in range(start + 1, n):
         px = {c: close[c][k] for c in COINS}
         if costs.funding:
@@ -224,12 +217,18 @@ def walk(days, close, gate_on, funding, start, money, costs, hold=False):
         out.days.append(days[k])
         out.equity.append(total)
         out.exposure.append(_exposed(qty, px, total))
+        _snap(out, cash, qty, px)
     return out
+
+
+def _snap(out, cash, qty, px):
+    out.tranches.append(tuple((cash[j], dict(qty[j])) for j in range(HOLD_DAYS)))
+    out.closes.append(dict(px))
 
 
 def _exposed(qty, px, total):
     notional = sum(qty[j][c] * px[c] for j in range(HOLD_DAYS) for c in COINS)
-    return min(1.0, max(0.0, notional / total)) if total > 0 else 0.0
+    return notional / total if total > 0 else 0.0
 
 
 # ---- the numbers of a period
@@ -256,18 +255,19 @@ class Stats:
 def stats(w: Walk) -> Stats:
     eq = w.equity
     steps = len(eq) - 1
-    rets = [eq[k] / eq[k - 1] - 1 for k in range(1, len(eq))]
+    seq = ([w.money] if w.money else []) + eq  # results run from the starting money, before the first day's costs
+    rets = [seq[k] / seq[k - 1] - 1 for k in range(1, len(seq))]
     sharpe = None
     if len(rets) > 1:
         mean = sum(rets) / len(rets)
         sd = math.sqrt(sum((r - mean) ** 2 for r in rets) / (len(rets) - 1))
         sharpe = mean / sd * math.sqrt(365) if sd > 0 else None
-    peak, worst = eq[0], 0.0
-    for e in eq:
+    peak, worst = seq[0], 0.0
+    for e in seq:
         peak = max(peak, e)
         worst = min(worst, e / peak - 1)
-    result = eq[-1] / eq[0] - 1
-    per_year = (eq[-1] / eq[0]) ** (365 / steps) - 1 if steps > 0 and eq[-1] > 0 else float("nan")
-    ex = w.exposure[1:] or [0.0]
+    result = eq[-1] / seq[0] - 1
+    per_year = (eq[-1] / seq[0]) ** (365 / steps) - 1 if steps > 0 and eq[-1] > 0 else float("nan")
+    ex = w.exposure or [0.0]
     return Stats(result, per_year, sharpe, worst, sum(ex) / len(ex), sum(1 for e in ex if e > 1e-9) / len(ex),
-                 w.fees, w.slippage, w.funding, w.funding_days, steps, eq[0], eq[-1])
+                 w.fees, w.slippage, w.funding, w.funding_days, steps, seq[0], eq[-1])

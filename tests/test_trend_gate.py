@@ -66,25 +66,6 @@ def test_appending_future_days_never_changes_an_earlier_decision():
     assert tg.gate_series(changed)[:600] == full[:600]
 
 
-def test_exposure_is_five_tranches_and_stays_between_zero_and_one():
-    on = [True, True, False, False, False, False, False, False]
-    assert tg.exposure_series(on) == pytest.approx([0.2, 0.4, 0.4, 0.4, 0.4, 0.2, 0.0, 0.0])
-    rng = np.random.default_rng(1)
-    ex = tg.exposure_series(list(rng.random(2000) < 0.5))
-    assert all(0 <= e <= 1 for e in ex) and tg.exposure_series([True] * 20)[-1] == 1.0
-
-
-def test_target_positions_for_an_equity_and_exposure():
-    closes = {"BTC": 100.0, "ETH": 10.0}
-    t = tg.target_positions(1000.0, 0.4, closes)
-    w = tg.weights(closes)
-    assert t["BTC"][0] == pytest.approx(400 * w["BTC"]) and t["BTC"][1] == pytest.approx(400 * w["BTC"] / 100)
-    assert sum(v[0] for v in t.values()) == pytest.approx(400.0)
-    for bad in (-0.01, 1.01):
-        with pytest.raises(tg.TrendGateError):
-            tg.target_positions(1000.0, bad, closes)
-
-
 # ---- costs and equity in the walk
 
 FLAT = {"BTC": [100.0] * 12, "ETH": [10.0] * 12}
@@ -117,23 +98,105 @@ def test_the_rule_walks_five_tranches_with_known_costs():
     on = [True, True] + [False] * 10
     w = tg.walk(DAYS, FLAT, on, {}, 0, 1000.0, tg.BOT_COSTS)
     rate = tg.PERP_FEE + tg.MODEL_SLIPPAGE["BTC"]
-    assert w.exposure[:8] == pytest.approx([0.0] * 0 + [0.2, 0.4, 0.4, 0.4, 0.4, 0.2, 0.0, 0.0], rel=1e-3)
+    assert w.exposure[:8] == pytest.approx([0.2, 0.4, 0.4, 0.4, 0.4, 0.2, 0.0, 0.0], rel=1e-3)
     # day 0 and day 1 each buy a fifth (200 USDC of money), day 5 and 6 sell them: four trades of 200/(1+rate)
     put = 200.0 / (1 + rate)
     assert w.traded == pytest.approx(4 * put) and w.fees + w.slippage == pytest.approx(4 * put * rate)
     assert w.equity[-1] == pytest.approx(1000.0 - 4 * put * rate)  # flat prices: only costs move the money
 
 
-def test_exposure_never_leaves_zero_to_one_on_a_wild_walk():
+def test_every_tranche_stays_within_its_money_on_a_moving_walk():
     rng = np.random.default_rng(3)
     n = 800
     days = [date(2021, 1, 1) + timedelta(days=k) for k in range(n)]
     close = {c: list(100 * np.cumprod(1 + rng.normal(0.001, 0.05, n))) for c in tg.COINS}
     gates = [g.on for g in tg.gate_series(tg.index_series(close))]
+    assert sum(gates) > 20
     funding = {c: {d: (0.0004, 24) for d in days} for c in tg.COINS}
     for hold in (False, True):
         w = tg.walk(days, close, gates, funding, 400, 2000.0, tg.BOT_COSTS, hold=hold)
-        assert all(0.0 <= e <= 1.0 for e in w.exposure) and all(e > 0 for e in w.equity)
+        assert len(w.tranches) == len(w.equity) == n - 400
+        for k, tranches in enumerate(w.tranches):
+            px = w.closes[k]
+            for cash, qty in tranches:
+                notional = sum(qty[c] * px[c] for c in tg.COINS)
+                assert cash >= -1e-9 and qty["BTC"] >= 0 and qty["ETH"] >= 0
+                assert notional <= cash + notional + 1e-9  # never more than the tranche's own money
+            total = sum(c + sum(q[x] * px[x] for x in tg.COINS) for c, q in tranches)
+            assert total == pytest.approx(w.equity[k])
+            assert 0.0 <= w.exposure[k] <= 1.0 + 1e-12  # not clamped: this is notional over equity
+            tg_pos = w.targets(k)
+            assert sum(v[1] for v in tg_pos.values()) == pytest.approx(w.exposure[k] * w.equity[k])
+        assert max(w.exposure) > 0.5 and all(e > 0 for e in w.equity)
+
+
+def test_holding_on_the_15_bps_line_follows_the_index_with_moving_prices():
+    rng = np.random.default_rng(11)
+    n = 40
+    days = [date(2024, 1, 1) + timedelta(days=k) for k in range(n)]
+    close = {c: list(50 * np.cumprod(1 + rng.normal(0, 0.05, n))) for c in tg.COINS}
+    index = tg.index_series(close)
+    w = tg.walk(days, close, [True] * n, {}, 3, 1000.0, tg.PAPER_COSTS, hold=True)
+    assert w.equity[-1] == pytest.approx(1000.0 / (1 + tg.PAPER_COST) * index[-1] / index[3])
+    assert w.equity[0] == pytest.approx(1000.0 / (1 + tg.PAPER_COST))
+    s = tg.stats(w)
+    assert s.result == pytest.approx(w.equity[-1] / 1000.0 - 1)  # measured from the starting money
+    assert s.worst_fall <= w.equity[0] / 1000.0 - 1 + 1e-12
+
+
+def moving(n=10):
+    rng = np.random.default_rng(5)
+    days = [date(2024, 3, 1) + timedelta(days=k) for k in range(n)]
+    return days, {c: list(100 * np.cumprod(1 + rng.normal(0, 0.06, n))) for c in tg.COINS}
+
+
+def test_the_rule_with_moving_prices_and_a_switching_gate_matches_hand_arithmetic():
+    days, close = moving(10)
+    costs = tg.CostModel("flat", 0.001, {"BTC": 0.0, "ETH": 0.0}, False)
+    r = 0.001
+    index = tg.index_series(close)
+    # decisions: tranche 0 buys day 0 and, the gate being on again on day 5, stays long and trades nothing;
+    # tranche 1 buys day 1 and is sold on day 6; tranche 2 stays in cash (gate off day 2, off day 7)
+    gate = [True, True, False, False, False, True, False, False, True, False]
+    w = tg.walk(days, close, gate, {}, 0, 1000.0, costs)
+    put = 200.0 / (1 + r)
+    t0 = lambda k: put * index[k] / index[0]  # noqa: E731 - tranche 0 held from day 0
+    t1 = lambda k: put * index[k] / index[1]  # noqa: E731
+    # hand equity: cash 200 per tranche; buying put costs put*r, so the tranche is fully spent
+    left = 200.0 - put - put * r  # exactly 0 by construction
+    assert left == pytest.approx(0.0, abs=1e-9)
+    expected = [t0(0) + 800.0, t0(1) + t1(1) + 600.0, t0(2) + t1(2) + 600.0, t0(3) + t1(3) + 600.0,
+                t0(4) + t1(4) + 600.0, t0(5) + t1(5) + 600.0]  # day 5: tranche 0 stays long, no trade
+    sold1 = t1(6) * (1 - r)  # day 6: tranche 1 sold at that close, paying its cost
+    expected.append(t0(6) + sold1 + 600.0)
+    assert w.equity[:7] == pytest.approx(expected)
+    # day 5 traded nothing: before day 6 only the two buys of `put`
+    w5 = tg.walk(days[:6], {c: close[c][:6] for c in tg.COINS}, gate[:6], {}, 0, 1000.0, costs)
+    assert w5.traded == pytest.approx(2 * put)
+    # day 8: tranche 3 (8 % 5) buys; day 7: tranche 2 sees gate off and stays in cash; tranche 2 never traded
+    assert w.tranches[7][2][0] == pytest.approx(200.0) and w.tranches[7][2][1] == {"BTC": 0.0, "ETH": 0.0}
+    assert w.tranches[8][3][1]["BTC"] > 0
+
+
+def test_funding_on_day_k_is_charged_on_the_position_held_after_day_k_minus_1():
+    days = [date(2024, 1, 1) + timedelta(days=k) for k in range(10)]
+    flat = {"BTC": [100.0] * 10, "ETH": [10.0] * 10}
+    # tranche 0 buys at the close of day 0 and is sold at the close of day 5 (its next decision, gate off)
+    gate = [True] + [False] * 9
+    funding = {"BTC": {days[k]: (0.001, 24) for k in range(0, 10)}, "ETH": {}}
+    w = tg.walk(days, flat, gate, funding, 0, 1000.0, NO_COST)
+    w_btc = tg.weights({"BTC": 100.0, "ETH": 10.0})["BTC"]
+    # funding is paid out of the tranche's own money, so the position shrinks by what was paid (no leverage):
+    # day k pays rate * the BTC share of the position left after day k-1's decision
+    position, pays = 200.0, []
+    for k in range(1, 10):
+        pay = 0.001 * w_btc * position if k <= 5 else 0.0  # held through days 1..5; sold at the close of day 5
+        pays.append(pay)
+        position -= pay if k <= 5 else 0.0
+    assert w.funding == pytest.approx(-sum(pays)) and w.funding_days == 5
+    changes = [w.equity[k] - w.equity[k - 1] for k in range(1, 10)]
+    assert changes == pytest.approx([-p for p in pays])
+    assert all(p > 0 for p in pays[:5]) and pays[5:] == [0.0] * 4  # nothing on day 0 (bought at its close) or after the sale
 
 
 def test_stats_for_a_fixed_equity_curve():
@@ -210,7 +273,7 @@ def test_recorded_responses_give_a_known_report_split_at_2023_09_01(tmp_path, do
         assert p["paper_cost"]["rule"]["funding_net"] == 0.0 and p["paper_cost"]["hold"]["fees"] > 0
     # the funding records start at midnight on 2023-03-01 (settled for 2023-02-28): the paper's years say so, the unseen years count it throughout
     assert paper["funding_from"] == "2023-02-28" and "begins" in paper["funding_note"]
-    assert unseen["funding_note"] == "funding counted on every day a position was held"
+    assert unseen["funding_note"].endswith("funding complete, no day missing") and unseen["funding_missing_days"] == 0
     assert unseen["bot"]["hold"]["funding_net"] < 0
     # every figure is the plain recomputation from the daily curve
     eq = [e for _d, e, _h, _x in unseen["daily"]]
@@ -233,7 +296,7 @@ def test_recorded_responses_give_a_known_report_split_at_2023_09_01(tmp_path, do
         assert line in text
 
 
-KNOWN = {"unseen": (0.1371, -0.2195), "paper": (2.563, -0.7191)}
+KNOWN = {"unseen": (0.1371, -0.22), "paper": (2.562, -0.7191)}
 
 
 def test_the_report_presents_the_past_never_a_forecast(tmp_path, doc):
@@ -251,6 +314,34 @@ def test_without_any_funding_the_report_says_the_history_is_missing(tmp_path):
     assert rep["periods"]["unseen"]["funding_note"].startswith("funding history missing")
     assert "funding history missing for this whole period" in text and rep["periods"]["unseen"]["bot"]["rule"][
         "funding_net"] == 0.0
+
+
+def test_a_missing_funding_day_inside_a_period_is_counted_and_said(tmp_path):
+    doc = make_doc()
+    lo, hi = ms(date(2024, 5, 10)), ms(date(2024, 5, 12))  # two whole days of BTC funding records missing
+    doc["funding"]["BTC"] = [e for e in doc["funding"]["BTC"] if not lo < e[0] <= hi]
+    (_md, js, text), _info = run(make_cfg(tmp_path), doc)
+    unseen = json.loads(js.read_text(encoding="utf-8"))["periods"]["unseen"]
+    assert unseen["funding_missing_days"] == 2 and "2 coin-days inside the period have no funding record" in text
+
+
+def test_a_start_run_neither_overwrites_the_default_report_nor_claims_a_gate_verdict(tmp_path, doc):
+    cfg = make_cfg(tmp_path)
+    (md1, js1, text1), _ = run(cfg, doc)
+    default_json = js1.read_text(encoding="utf-8")
+    (md2, js2, text2), _ = run(cfg, doc, start=date(2024, 1, 1))
+    (md3, js3, text3), _ = run(cfg, doc, money=500.0)
+    (md4, js4, text4), _ = run(cfg, doc, end=date(2024, 12, 31))
+    assert len({md1, md2, md3, md4}) == 4 and "2000usdc" in md1.name and "500usdc" in md3.name
+    assert "2024-01-01" in md2.name and "2024-12-31" in md4.name
+    assert js1.read_text(encoding="utf-8") == default_json and md1.read_text(encoding="utf-8") == text1  # untouched
+    assert "The history gate passed" in text1 or "The history gate did not pass" in text1
+    for text, js in ((text2, js2), (text4, js4)):
+        assert "The history gate" not in text and "This run is not the history gate" in text
+        gate = json.loads(js.read_text(encoding="utf-8"))["history_gate"]
+        assert gate["passed"] is None and gate["judged"] is False
+    assert json.loads(js1.read_text(encoding="utf-8"))["history_gate"]["judged"] is True
+    assert json.loads(js3.read_text(encoding="utf-8"))["history_gate"]["judged"] is True  # other money: same window
 
 
 def test_the_test_can_be_asked_for_other_money_and_a_later_start(tmp_path, doc):
