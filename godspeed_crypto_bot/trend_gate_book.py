@@ -9,14 +9,22 @@ backtest walks with: five tranches of a fifth, the tranche for book day n is n m
 day, a tranche that stays long trades nothing, funding comes out of the tranche's money, day k's funding is charged
 on the positions held after day k-1's decision, costs are ledger.PERP_FEE plus MODEL_SLIPPAGE.
 
-Fill-price choice (the same as the bot's daily paper runs, e.g. the AI news books in news_book.py, which take the
-live mainnet price at run time): the decision uses the closed day's close (the rank needs a closed day, and weights
-come from that close), and its trades are FILLED at the mainnet mid read at run time plus the modelled slippage. The
-row stores both the close and the fill prices. A missed day caught up later cannot be filled at a price of its own
-day, so it is filled at its stored close and the row carries catch_up=1. Positions and equity are always marked at the
-closes, so the book, the replay and hold differ only by what the fills cost. Replay = the backtest rules
-(``trend_gate.walk``'s model) over the book's days with every fill at its close; its gap to the book is what the
-plan's forward verdict measures. Hold buys the market on the start day at the same fill prices and costs.
+Fill-price rule (fixed before day one). The decision uses the closed day's close (the rank needs a closed day, and
+weights come from that close). Its trades are filled at the mainnet mid read at run time plus the modelled slippage,
+as the bot's other daily paper runs do, but ONLY if that mid is fresh: read within 30 minutes after the day's close
+(00:00 UTC of the next day) AND within 2% of the close, and a finite positive number. Otherwise the fill is at the
+close and the row is flagged late=1. A late fill is no mistake, only a run that came too long after the close for a
+price that still means "the close"; without the guard, the hour a run happened would decide the verdict. A missed day
+caught up later can only be filled at its stored close: those rows are flagged catch_up=1 (separate from late).
+Every row stores the close, the fill prices, the mid itself and the UTC time it was read. Positions and equity are
+always marked at the closes, so the book, the replay and hold differ only by what their fills cost.
+
+Replay = the backtest rules (``trend_gate.walk``'s model) over the book's days with every fill at its close. Hold buys
+the market on the start day at the same fills and costs.
+
+The verdict gap (``verdict_gap_pp`` in status, limit 0.25): the largest absolute difference, over all days of the
+period, between the book's return on a single day and the replay's return on that same day, in percentage points. The
+cumulative gap (``cumulative_gap_pp``) is information only.
 
 The book starts with 2,000 pretend USDC in cash on the first closed day it processes. Running again changes nothing
 for days already booked, and a day is only ever decided from closes of that day and before.
@@ -25,18 +33,33 @@ for days already booked, and a day is only ever decided from closes of that day 
 from __future__ import annotations
 
 import json
+import math
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from . import trend_gate as tg
 
 MONEY = 2000.0
 VERDICT_DAYS = 90
 GAP_LIMIT_PP = 0.25
+FRESH_MINUTES = 30
+FRESH_BAND = 0.02
+SETTLEMENTS = 24
 
 
 class BookError(ValueError):
     """The inputs cannot be used; the message is one plain sentence."""
+
+
+def _clean(mids):
+    out = {}
+    for c in tg.COINS:
+        try:
+            v = float(mids[c])
+        except (KeyError, TypeError, ValueError):
+            v = None
+        out[c] = v if v is not None and math.isfinite(v) else None
+    return out
 
 
 def _gap_pp(book_equity, replay_equity, money):
@@ -54,12 +77,30 @@ def _load(store):
             "replay": tg.Tranches.from_doc(json.loads(row["replay"]), tg.BOT_COSTS)}
 
 
-def run(store, days, closes, funding, mids, today, money=MONEY):
+def fresh_mids(day, close, mids, read_at):
+    """(mids to fill at or None, flagged late). Fresh: read 0-30 minutes after the day's close, within 2% of it."""
+    if not mids:
+        return None, False
+    try:
+        vals = {c: float(mids[c]) for c in tg.COINS}
+        good = all(math.isfinite(v) and v > 0 for v in vals.values())
+    except (KeyError, TypeError, ValueError):
+        return None, True
+    if not good or read_at is None:
+        return None, True
+    after = (read_at - datetime(day.year, day.month, day.day, tzinfo=timezone.utc) - timedelta(days=1)).total_seconds()
+    if not 0 <= after <= FRESH_MINUTES * 60 or any(abs(vals[c] / close[c] - 1) > FRESH_BAND for c in tg.COINS):
+        return None, True
+    return vals, False
+
+
+def run(store, days, closes, funding, mids, today, money=MONEY, read_at=None):
     """Book every closed day after the last booked one, in order. Returns the days booked by this call.
 
     ``days``/``closes``: the whole daily history from its first day through the last closed day, no gaps (coin ->
     closes); ``funding``: coin -> {day: (rate sum, settlements)}; ``mids``: coin -> the price read now, used for the
-    newest day only (None: fill at the close); ``today``: the current UTC date, only earlier days are closed.
+    newest day only (None: fill at the close) and
+    read at ``read_at`` (a UTC datetime); ``today``: the current UTC date, only earlier days are closed.
     """
     n = len(days)
     if n == 0 or any(len(closes[c]) != n for c in tg.COINS):
@@ -83,13 +124,17 @@ def run(store, days, closes, funding, mids, today, money=MONEY):
     for k in pending:
         px = {c: closes[c][k] for c in tg.COINS}
         newest = k == n - 1
-        fill = {c: float(mids[c]) for c in tg.COINS} if (newest and mids) else dict(px)
-        if any(not fill[c] > 0 for c in tg.COINS):
-            raise BookError("A fill price must be a positive number.")
-        catch_up = int(not (newest and mids))  # filled at the stored close, not at a price read at run time
+        offered = mids if newest else None
+        usable, late = fresh_mids(days[k], px, offered, read_at)
+        fill = usable or dict(px)
+        catch_up = int(not newest)  # a day that is not the newest can only be filled at its stored close
+        if newest and not mids:
+            catch_up = 1  # no price was read at run time at all
         g = gates[k]
         with store.tx():
             before = (state["rule"].funding, state["rule"].fees, state["rule"].slippage) if state else (0.0, 0.0, 0.0)
+            recs_now = {c: funding.get(c, {}).get(days[k]) for c in tg.COINS}
+            short = int(any(not r or r[1] < SETTLEMENTS for r in recs_now.values()))
             if state is not None:
                 state["rule"].trades.clear()  # the day's trades: any funding shrink first, then the decision
             if state is None:
@@ -100,7 +145,7 @@ def run(store, days, closes, funding, mids, today, money=MONEY):
                     state["hold"].decide(j, px, True, fill)
             else:
                 number = (days[k] - state["start_day"]).days
-                recs = {c: funding.get(c, {}).get(days[k]) for c in tg.COINS}
+                recs = recs_now
                 state["rule"].charge_funding(recs, px, fill)
                 state["replay"].charge_funding(recs, px)
                 state["hold"].charge_funding(recs, px, fill)
@@ -114,10 +159,11 @@ def run(store, days, closes, funding, mids, today, money=MONEY):
             today_funding = rule.funding - before[0]
             fees, slip = rule.fees - before[1], rule.slippage - before[2]
             store.db.execute(
-                "INSERT INTO trend_gate_days(day, catch_up, closes, fills, index_value, r28, rank, history_values, "
+                "INSERT INTO trend_gate_days(day, catch_up, late, mid_read_at, mids, funding_short, closes, fills, index_value, r28, rank, history_values, "
                 "gate, exposure, targets, trades, funding, fees, slippage, equity, hold_equity, hold_exposure, "
-                "replay_equity, replay_exposure, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (str(days[k]), catch_up, json.dumps(px), json.dumps(fill), index[k], g.r28, g.rank, g.values,
+                "replay_equity, replay_exposure, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (str(days[k]), catch_up, int(late), read_at.astimezone(timezone.utc).isoformat() if offered and read_at else None,
+                 json.dumps(_clean(offered)) if offered else None, short, json.dumps(px), json.dumps(fill), index[k], g.r28, g.rank, g.values,
                  int(g.on), rule.exposure(px), json.dumps(targets, sort_keys=True), json.dumps(trades), today_funding,
                  fees, slip, equity, hold_equity, hold.exposure(px), replay_equity, replay.exposure(px), time.time()))
             for t in trades:
@@ -147,14 +193,11 @@ def status(store):
     rows = store.db.execute("SELECT * FROM trend_gate_days ORDER BY day").fetchall()
     last = rows[-1]
     first_day, last_day = date.fromisoformat(st["start_day"]), date.fromisoformat(last["day"])
-    gaps, daily = [], []
-    prev = (money, money, money)
-    for r in rows:
-        gaps.append(_gap_pp(r["equity"], r["replay_equity"], money))
-        cur = (r["equity"], r["replay_equity"], r["hold_equity"])
-        daily.append(abs((cur[0] / prev[0] - cur[1] / prev[1]) * 100))
-        prev = cur
-    calendar = (last_day - first_day).days + 1
+    prev_book = prev_replay = money
+    verdict_gap = 0.0
+    for r in rows:  # a single day's return of the book against the replay's on that same day
+        verdict_gap = max(verdict_gap, abs((r["equity"] / prev_book - r["replay_equity"] / prev_replay) * 100))
+        prev_book, prev_replay = r["equity"], r["replay_equity"]
 
     def line(equity, exposure):
         return {"equity": equity, "result": equity / money - 1, "exposure": exposure}
@@ -167,14 +210,25 @@ def status(store):
             worst[key] = min(worst[key], r[col] / peak[key] - 1)
     return {
         "started": True, "start_day": st["start_day"], "starting_money": money, "last_day": last["day"],
-        "days_run": len(rows), "days_toward_verdict": calendar, "days_needed_for_verdict": VERDICT_DAYS,
+        "days_run": len(rows), "days_toward_verdict": (last_day - first_day).days + 1,
+        "days_needed_for_verdict": VERDICT_DAYS,
         "book": {**line(last["equity"], last["exposure"]), "gate": bool(last["gate"]), "rank": last["rank"],
                  "r28": last["r28"], "targets": json.loads(last["targets"]), "worst_fall": worst["book"],
-                 "last_fill_was_catch_up": bool(last["catch_up"]), "catch_up_days": sum(r["catch_up"] for r in rows)},
+                 "last_fill": {"late": bool(last["late"]), "catch_up": bool(last["catch_up"]),
+                               "mids": json.loads(last["mids"]) if last["mids"] else None,
+                               "mid_read_at": last["mid_read_at"], "closes": json.loads(last["closes"])}},
         "hold": {**line(last["hold_equity"], last["hold_exposure"]), "worst_fall": worst["hold"]},
         "replay": {**line(last["replay_equity"], last["replay_exposure"]), "worst_fall": worst["replay"]},
-        "gap_to_replay_pp": gaps[-1], "largest_gap_to_replay_pp": max(gaps, key=abs),
-        "largest_daily_gap_to_replay_pp": max(daily), "gap_limit_pp": GAP_LIMIT_PP,
+        "days_late": sum(r["late"] for r in rows), "days_catch_up": sum(r["catch_up"] for r in rows),
+        "days_funding_short": sum(r["funding_short"] for r in rows),
+        "verdict_gap_pp": verdict_gap, "verdict_gap_limit_pp": GAP_LIMIT_PP,
+        "verdict_gap_is": "the largest absolute difference, over all days, between the book's return on one day and "
+                          "the replay's return on that same day, in percentage points",
+        "cumulative_gap_pp": _gap_pp(last["equity"], last["replay_equity"], money),
+        "cumulative_gap_is": "information only: the book's result minus the replay's, since the start",
+        "fill_rule": "a fill uses the run-time mainnet mid only if it was read within 30 minutes after the day's close "
+                     "and lies within 2% of the close; otherwise it is at the close and the day is late; a caught-up "
+                     "day is at its stored close and is catch_up",
     }
 
 

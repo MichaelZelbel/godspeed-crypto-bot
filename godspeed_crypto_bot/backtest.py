@@ -36,6 +36,11 @@ FIRST_LINE = ("This is a test against the past, not a forecast: it shows what th
 BUILTIN_COINS = {"trend": ("BTC", "ETH"), "carry": ("BTC", "ETH", "SOL"), "mix": ("BTC", "ETH", "SOL")}
 EARLIEST = date(2020, 1, 1)  # asking for candles from here returns everything Hyperliquid has
 CACHE_FORMAT = 1
+SETTLEMENTS_PER_DAY = 24  # Hyperliquid settles funding every hour
+FRESH_SECONDS = 30 * 60  # a day that ended less than this ago may still be missing its last settlements
+RETRY_SECONDS = 10 * 60  # how long a call waits for them
+RETRY_ATTEMPTS = 10
+RECHECK_DAYS = 3  # a short day this recent is asked for again by later calls
 
 
 class BacktestError(RuntimeError):
@@ -84,9 +89,9 @@ class PriceCache:
     Only closed days are kept. A later test fetches only the days after the last one kept (candles) or outside the
     range already kept (funding)."""
 
-    def __init__(self, folder, market, last_day: date, sleep=time.sleep):
+    def __init__(self, folder, market, last_day: date, sleep=time.sleep, clock=time.time):
         self.folder = Path(folder)
-        self.market, self.last_day, self.sleep = market, last_day, sleep
+        self.market, self.last_day, self.sleep, self.clock = market, last_day, sleep, clock
 
     def candles(self, inst):
         """{day: (open, high, low, close, trades)} for every closed day Hyperliquid has, through ``last_day``."""
@@ -98,15 +103,24 @@ class PriceCache:
         if through is None or through < self.last_day:
             start = EARLIEST if through is None else through + timedelta(days=1)
             rows = _patient(self.market.daily_candles, inst, start, self.last_day, sleep=self.sleep)
+            got = [c.day for c in rows if c.closed and c.day <= self.last_day]
             for c in rows:
                 if c.closed and c.day <= self.last_day:
                     doc["candles"][_iso(c.day)] = [c.open, c.high, c.low, c.close, c.trades]
-            doc["through"] = _iso(self.last_day)
+            # only as far as a candle was actually received: a day the exchange had not published yet is asked for
+            # again next time, never skipped for good
+            if got:
+                doc["through"] = _iso(max(got))
             _write_json(path, doc)
         return {date.fromisoformat(k): tuple(v) for k, v in doc["candles"].items()}
 
     def funding(self, coin, first: date, last: date):
-        """{day: (rate sum, settlements)} for first..last, the way the bot sums funding per day."""
+        """{day: (rate sum, settlements)} for first..last, the way the bot sums funding per day.
+
+        A day Hyperliquid has published fewer than SETTLEMENTS_PER_DAY settlements for is never final while it is
+        recent (the last RECHECK_DAYS days before now): a day that ended less than FRESH_SECONDS ago is asked for
+        again for up to RETRY_SECONDS within this call, and any recent short day is asked for again by every later
+        call. The count stays with the day, so a caller can see it was short."""
         path = self.folder / f"funding-{coin}.json"
         doc = _read_json(path) or {"format": CACHE_FORMAT, "days": {}, "from": None, "through": None}
         have_from = date.fromisoformat(doc["from"]) if doc["from"] else None
@@ -119,14 +133,20 @@ class PriceCache:
                 spans.append((first, have_from - timedelta(days=1)))
             if last > have_through:
                 spans.append((have_through + timedelta(days=1), last))
-        for a, b in spans:
-            events = _patient(self.market.funding_history, coin, day_ms(a) - DAY_MS, day_ms(b) + DAY_MS + 60_000,
-                              sleep=self.sleep)
-            for d, (s, n) in funding_through_close(events, a, b).items():
-                doc["days"][_iso(d)] = [s, n]
-        if spans:
+            now = self.clock()
+            short = [d for d in (date.fromisoformat(k) for k, v in doc["days"].items() if v[1] < SETTLEMENTS_PER_DAY)
+                     if first <= d <= last and now - (day_ms(d) + DAY_MS) / 1000 < RECHECK_DAYS * 86400
+                     and not any(a <= d <= b for a, b in spans)]
+            if _iso(last) not in doc["days"] and now - (day_ms(last) + DAY_MS) / 1000 < RECHECK_DAYS * 86400 \
+                    and not any(a <= last <= b for a, b in spans):
+                short.append(last)  # a recent day with no record at all
+            if short:
+                spans.append((min(short), last))
+        self._fetch_funding(coin, doc, spans)
+        if spans or have_from is None:
             doc["from"] = _iso(min(first, have_from) if have_from else first)
             doc["through"] = _iso(max(last, have_through) if have_through else last)
+            self._wait_for_the_last_settlements(coin, doc, last)
             _write_json(path, doc)
         out = {}
         for k, v in doc["days"].items():
@@ -134,6 +154,24 @@ class PriceCache:
             if first <= d <= last:
                 out[d] = (float(v[0]), int(v[1]))
         return out
+
+    def _fetch_funding(self, coin, doc, spans):
+        for a, b in spans:
+            events = _patient(self.market.funding_history, coin, day_ms(a) - DAY_MS, day_ms(b) + DAY_MS + 60_000,
+                              sleep=self.sleep)
+            for d, (s, n) in funding_through_close(events, a, b).items():
+                doc["days"][_iso(d)] = [s, n]
+
+    def _wait_for_the_last_settlements(self, coin, doc, last):
+        """The day that has just ended may not have all its settlements yet: ask again for a while."""
+        for _ in range(RETRY_ATTEMPTS):
+            count = (doc["days"].get(_iso(last)) or [0, 0])[1]
+            if count >= SETTLEMENTS_PER_DAY:
+                return
+            if self.clock() - (day_ms(last) + DAY_MS) / 1000 >= FRESH_SECONDS:
+                return
+            self.sleep(RETRY_SECONDS / RETRY_ATTEMPTS)
+            self._fetch_funding(coin, doc, [(last, last)])
 
 
 # ---- the period and the history

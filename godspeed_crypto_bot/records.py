@@ -427,6 +427,10 @@ CREATE TABLE IF NOT EXISTS trend_gate_state (
 CREATE TABLE IF NOT EXISTS trend_gate_days (
     day TEXT PRIMARY KEY,
     catch_up INTEGER NOT NULL,
+    late INTEGER NOT NULL DEFAULT 0,
+    mid_read_at TEXT,
+    mids TEXT,
+    funding_short INTEGER NOT NULL DEFAULT 0,
     closes TEXT NOT NULL,
     fills TEXT NOT NULL,
     index_value REAL NOT NULL,

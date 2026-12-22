@@ -93,6 +93,8 @@ def _compact(cmd, result):
     """What an invocation record keeps of a command's result."""
     if not isinstance(result, dict):
         return result
+    if cmd == "trend-gate":
+        return {k: result.get(k) for k in ("booked", "last_day", "days_run", "days_late", "error") if k in result}
     if cmd == "run-daily":
         keep = ("day", "status", "note", "strategy_equity", "carry_active", "restrictions", "peg_gaps", "warnings")
         out = {k: result.get(k) for k in keep if k in result}
@@ -560,25 +562,31 @@ def main(argv=None):
             store.close()
 
 
+def _utc_now():
+    return datetime.now(timezone.utc)
+
+
 def _trend_gate(args, cfg, store):
     """`trend-gate run` books every closed day after the last booked one (prices are public, mainnet, no key);
     `trend-gate status` only reads the records."""
     if args.action == "status":
         return trend_gate_book.status(store)
-    today = datetime.now(timezone.utc).date()
+    now = _utc_now()
+    today = now.date()
     last_day = today - timedelta(days=1)
-    market = HyperliquidMarketData("mainnet", None, trend_gate.COINS)
-    cache = backtest.PriceCache(cfg.state_path / "trend-gate-cache", market, last_day)
-    days, closes, _first = backtest_trend_gate.load_closes(cache, market, last_day)
     row = store.db.execute("SELECT last_day FROM trend_gate_state WHERE id=1").fetchone()
     first_new = date.fromisoformat(row["last_day"]) + timedelta(days=1) if row else last_day
     if first_new > last_day:
         return {"booked": [], **trend_gate_book.status(store)}
+    market = HyperliquidMarketData("mainnet", None, trend_gate.COINS)
+    cache = backtest.PriceCache(cfg.state_path / "trend-gate-cache", market, last_day)
+    days, closes, _first = backtest_trend_gate.load_closes(cache, market, last_day)
     funding = {c: cache.funding(c, first_new, last_day) for c in trend_gate.COINS}
     insts = market.instruments()
     everything = market.mids()
+    read_at = _utc_now()
     mids = {c: everything[insts[(c, "perp")].name] for c in trend_gate.COINS}
-    booked = trend_gate_book.run(store, days, closes, funding, mids, today)
+    booked = trend_gate_book.run(store, days, closes, funding, mids, today, read_at=read_at)
     return {"booked": booked, **trend_gate_book.status(store)}
 
 
@@ -589,7 +597,17 @@ def _dispatch(args, cfg, store, notifier, rec=None):
         _print(bot.status(cfg, store))
         return 0
     if cmd == "trend-gate":
-        rec["outcome"] = _trend_gate(args, cfg, store)
+        try:
+            rec["outcome"] = _trend_gate(args, cfg, store)
+        except (trend_gate_book.BookError, backtest.BacktestError) as exc:
+            rec["outcome"] = {"error": str(exc)}
+            print(f"{names.NAME}: {exc} Nothing more was booked.", file=sys.stderr)
+            return 1
+        except Exception as exc:  # noqa: BLE001 - a network or exchange failure: one sentence, never a traceback
+            rec["outcome"] = {"error": type(exc).__name__}
+            print(f"{names.NAME}: the trend gate's practice book could not read Hyperliquid's prices "
+                  f"({type(exc).__name__}) and booked nothing; a later run catches up.", file=sys.stderr)
+            return 1
         _print(rec["outcome"])
         return 0
     if cmd == "ai-news" and args.action == "collect-score":
