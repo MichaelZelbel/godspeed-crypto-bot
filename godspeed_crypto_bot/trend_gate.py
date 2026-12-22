@@ -144,6 +144,99 @@ def _funding_for(funding, coin, day):
     return rec if rec and rec[1] else None
 
 
+class Tranches:
+    """The one model: five tranches of one fifth each, their cash and quantities, and the costs they have paid.
+
+    ``walk`` (the backtest) and the practice book (trend_gate_book.py) both move money only through this class, so
+    they cannot differ. A decision is made on ``basis`` prices (the day's closes: gate weights come from them) and
+    filled at ``fill`` prices (the same closes in the backtest; the market's price at run time in the practice book).
+    """
+
+    def __init__(self, money, costs):
+        self.costs = costs
+        self.cash = [money / HOLD_DAYS] * HOLD_DAYS
+        self.qty = [dict.fromkeys(COINS, 0.0) for _ in range(HOLD_DAYS)]
+        self.fees = self.slippage = self.funding = self.traded = 0.0
+        self.funding_days = 0
+        self.trades = []  # what the last calls changed: dicts, cleared by the caller
+        self.worst_rate = max(costs.rate(c) for c in COINS)
+
+    def trade(self, j, target_qty, fill):
+        costs = self.costs
+        for c in COINS:
+            notional = abs(target_qty[c] - self.qty[j][c]) * fill[c]
+            fee, slip = notional * costs.fee, notional * costs.slippage[c]
+            self.fees += fee
+            self.slippage += slip
+            self.traded += notional
+            self.cash[j] -= notional * costs.rate(c)
+            self.cash[j] += (self.qty[j][c] - target_qty[c]) * fill[c]
+            if target_qty[c] != self.qty[j][c]:
+                self.trades.append({"tranche": j, "coin": c, "from": self.qty[j][c], "to": target_qty[c],
+                                    "price": fill[c], "fee": fee, "slippage": slip})
+            self.qty[j][c] = target_qty[c]
+
+    def decide(self, j, basis, on, fill=None):
+        """Re-decide tranche j: long the market at the basis weights when ``on``, cash when not."""
+        fill = fill or basis
+        if on and any(self.qty[j][c] > 0 for c in COINS):
+            return  # a tranche that stays long trades nothing: fixed quantities keep the weights
+        value = self.cash[j] + sum(self.qty[j][c] * fill[c] for c in COINS)
+        if on:
+            w = weights(basis)
+            put = value / (1 + self.worst_rate)  # fees fit inside the tranche: never more than 1 times the money
+            self.trade(j, {c: put * w[c] / fill[c] for c in COINS}, fill)
+        else:
+            self.trade(j, dict.fromkeys(COINS, 0.0), fill)
+
+    def charge_funding(self, recs, close, fill=None):
+        """One day's funding on the positions held. ``recs``: coin -> (rate sum, settlements) or None. Funding comes
+        out of the tranche's money; a tranche pushed below zero shrinks its position (never more than 1 times it)."""
+        fill = fill or close
+        booked = False
+        for c in COINS:
+            rec = recs.get(c)
+            if not rec or not rec[1]:
+                continue
+            for j in range(HOLD_DAYS):
+                pay = rec[0] * self.qty[j][c] * close[c]
+                if pay:
+                    self.funding -= pay
+                    self.cash[j] -= pay
+                    booked = True
+        self.funding_days += booked
+        for j in range(HOLD_DAYS):
+            if self.cash[j] < 0:
+                held = sum(self.qty[j][c] * close[c] for c in COINS)
+                keep = max(0.0, 1 - (-self.cash[j] / (1 - self.worst_rate)) / held) if held > 0 else 0.0
+                self.trade(j, {c: self.qty[j][c] * keep for c in COINS}, fill)
+        return booked
+
+    def total(self, px):
+        return sum(self.cash[j] + sum(self.qty[j][c] * px[c] for c in COINS) for j in range(HOLD_DAYS))
+
+    def exposure(self, px):
+        return _exposed(self.qty, px, self.total(px))
+
+    def positions(self, px):
+        """What is held in all: coin -> (quantity, notional at ``px``)."""
+        qty = {c: sum(t[c] for t in self.qty) for c in COINS}
+        return {c: (qty[c], qty[c] * px[c]) for c in COINS}
+
+    def to_doc(self):
+        return {"cash": list(self.cash), "qty": [dict(q) for q in self.qty], "fees": self.fees,
+                "slippage": self.slippage, "funding": self.funding, "traded": self.traded,
+                "funding_days": self.funding_days}
+
+    @classmethod
+    def from_doc(cls, doc, costs):
+        t = cls(1.0, costs)
+        t.cash, t.qty = list(doc["cash"]), [dict(q) for q in doc["qty"]]
+        t.fees, t.slippage, t.funding, t.traded = doc["fees"], doc["slippage"], doc["funding"], doc["traded"]
+        t.funding_days = doc["funding_days"]
+        return t
+
+
 def walk(days, close, gate_on, funding, start, money, costs, hold=False):
     """The rule (or, with ``hold``, holding the market) from day index ``start`` to the end of ``days``.
 
@@ -156,68 +249,30 @@ def walk(days, close, gate_on, funding, start, money, costs, hold=False):
     n = len(days)
     if not 0 <= start < n or not (math.isfinite(money) and money > 0):
         raise TrendGateError("There is nothing to walk.")
-    cash = [money / HOLD_DAYS] * HOLD_DAYS
-    qty = [dict.fromkeys(COINS, 0.0) for _ in range(HOLD_DAYS)]
+    tr = Tranches(money, costs)
     out = Walk([days[start]], [money], [0.0], money)
-    worst_rate = max(costs.rate(c) for c in COINS)
-
-    def trade(j, target_qty, px):
-        for c in COINS:
-            notional = abs(target_qty[c] - qty[j][c]) * px[c]
-            out.fees += notional * costs.fee
-            out.slippage += notional * costs.slippage[c]
-            out.traded += notional
-            cash[j] -= notional * costs.rate(c)
-            cash[j] += (qty[j][c] - target_qty[c]) * px[c]
-            qty[j][c] = target_qty[c]
-
-    def decide(j, px, on):
-        if on and any(qty[j][c] > 0 for c in COINS):
-            return  # a tranche that stays long trades nothing: fixed quantities keep the weights
-        value = cash[j] + sum(qty[j][c] * px[c] for c in COINS)
-        if on:
-            w = weights(px)
-            put = value / (1 + worst_rate)  # fees fit inside the tranche: never more than 1 times the money
-            trade(j, {c: put * w[c] / px[c] for c in COINS}, px)
-        else:
-            trade(j, dict.fromkeys(COINS, 0.0), px)
-
     px0 = {c: close[c][start] for c in COINS}
     if hold:
         for j in range(HOLD_DAYS):
-            decide(j, px0, True)
+            tr.decide(j, px0, True)
     else:
-        decide(0, px0, bool(gate_on[start]))
-    out.equity[0] = sum(cash[j] + sum(qty[j][c] * px0[c] for c in COINS) for j in range(HOLD_DAYS))
-    out.exposure[0] = _exposed(qty, px0, out.equity[0])
-    _snap(out, cash, qty, px0)
+        tr.decide(0, px0, bool(gate_on[start]))
+    out.equity[0] = tr.total(px0)
+    out.exposure[0] = tr.exposure(px0)
+    _snap(out, tr.cash, tr.qty, px0)
     for k in range(start + 1, n):
         px = {c: close[c][k] for c in COINS}
         if costs.funding:
-            booked = False
-            for c in COINS:
-                rec = _funding_for(funding, c, days[k])
-                if not rec:
-                    continue
-                for j in range(HOLD_DAYS):
-                    pay = rec[0] * qty[j][c] * px[c]
-                    if pay:
-                        out.funding -= pay
-                        cash[j] -= pay
-                        booked = True
-            out.funding_days += booked
-            for j in range(HOLD_DAYS):  # funding comes out of the tranche's money: never more than 1 times it
-                if cash[j] < 0:
-                    held = sum(qty[j][c] * px[c] for c in COINS)
-                    keep = max(0.0, 1 - (-cash[j] / (1 - worst_rate)) / held) if held > 0 else 0.0
-                    trade(j, {c: qty[j][c] * keep for c in COINS}, px)
+            tr.charge_funding({c: _funding_for(funding, c, days[k]) for c in COINS}, px)
         if not hold:
-            decide((k - start) % HOLD_DAYS, px, bool(gate_on[k]))
-        total = sum(cash[j] + sum(qty[j][c] * px[c] for c in COINS) for j in range(HOLD_DAYS))
+            tr.decide((k - start) % HOLD_DAYS, px, bool(gate_on[k]))
+        total = tr.total(px)
         out.days.append(days[k])
         out.equity.append(total)
-        out.exposure.append(_exposed(qty, px, total))
-        _snap(out, cash, qty, px)
+        out.exposure.append(tr.exposure(px))
+        _snap(out, tr.cash, tr.qty, px)
+    out.fees, out.slippage, out.funding, out.traded = tr.fees, tr.slippage, tr.funding, tr.traded
+    out.funding_days = tr.funding_days
     return out
 
 
