@@ -13,7 +13,7 @@ import json
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from . import news_book, records, strategy_file
+from . import news_book, records, strategy_file, trend_gate_book
 from .ledger import MODEL_SLIPPAGE, PERP_FEE, SPOT_FEE
 from .names import DISPLAY_NAME
 
@@ -194,7 +194,32 @@ def _ai_news_lines(doc):
     return lines + [""]
 
 
-def markdown(cfg, doc_week, doc_all, today, ict=None, ai_news=None):
+def _trend_gate_lines(doc):
+    lines = ["## Trend gate test", "", "Practice with pretend money.", ""]
+    if not doc.get("started"):
+        return lines + [doc.get("note") or "The book has not run yet.", "", doc["verdict_rule"], ""]
+    book, hold, mix = doc["book"], doc["hold"], doc.get("mix")
+    mix_text = (f"the unchanged daily mix {_pct(mix['result'])}" if mix else
+                "the unchanged daily mix has too few recorded days to compare")
+    lines += [
+        f"- Days run: {doc['days_run']}, from {doc['start_day']} to {doc['last_day']}, "
+        f"starting with {_usd(doc['starting_money'])} pretend USDC.",
+        f"- Return: {_pct(book['result'])}; worst fall from a high point {_pct(book['worst_fall'])}; "
+        f"in the market on average {book['invested'] * 100:.0f}% of the time.",
+        f"- Over the same days: holding Bitcoin and Ether {_pct(hold['result'])} (worst fall "
+        f"{_pct(hold['worst_fall'])}); {mix_text}.",
+        f"- Days toward the {doc['days_needed_for_verdict']}-day verdict: {doc['days_toward_verdict']}.",
+        f"- Days that ran late: {doc['days_late']}; days caught up afterwards: {doc['days_catch_up']}"
+        + (f"; days with some funding missing: {doc['days_funding_short']}" if doc["days_funding_short"] else "") + ".",
+        f"- Verdict: {doc['verdict']}. {doc['verdict_reason']}",
+        "", "The test against the past:",
+    ]
+    hist = doc["history"]
+    lines += [f"- {x}" for x in hist["lines"]] if hist["available"] else [f"- {hist['note']}"]
+    return lines + ["", f"The rule: {doc['verdict_rule']}", ""]
+
+
+def markdown(cfg, doc_week, doc_all, today, ict=None, ai_news=None, trend_gate=None):
     lines = [
         f"# {DISPLAY_NAME}: week to {today}",
         "",
@@ -242,6 +267,8 @@ def markdown(cfg, doc_week, doc_all, today, ict=None, ai_news=None):
         lines += _ict_lines(ict)
     if ai_news:
         lines += _ai_news_lines(ai_news)
+    if trend_gate:
+        lines += _trend_gate_lines(trend_gate)
     return "\n".join(lines)
 
 
@@ -251,12 +278,13 @@ def weekly(cfg, store, today: date | None = None, out_dir: Path | None = None):
     whole = compare(store)
     ict = ict_doc(cfg, store, today)
     ai_news = news_book.snapshot(store)
-    text = markdown(cfg, week, whole, today, ict, ai_news)
+    trend_gate = trend_gate_book.snapshot(store, cfg.state_path)
+    text = markdown(cfg, week, whole, today, ict, ai_news, trend_gate)
     out_dir = Path(out_dir or cfg.reports_path)
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"weekly-{cfg.mode}-{cfg.network}-{today}.md"
     path.write_text(text, encoding="utf-8")
     (out_dir / f"weekly-{cfg.mode}-{cfg.network}-{today}.json").write_text(
-        json.dumps({"week": week, "all": whole, **({"ict": ict} if ict else {}), "ai_news": ai_news},
+        json.dumps({"week": week, "all": whole, **({"ict": ict} if ict else {}), "ai_news": ai_news, "trend_gate": trend_gate},
                    indent=1, default=str), encoding="utf-8")
     return path, text

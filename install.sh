@@ -214,7 +214,7 @@ main() {
   # only if it was switched on (enabled), so an update, and a rerun after a failed one, leaves it as it was.
   local k ict_was_running=no
   systemctl is-enabled --quiet "$NAME-ict.timer" 2>/dev/null && ict_was_running=yes
-  for k in daily guard deadline report terms relay ict ai-news-score ai-news-paper; do
+  for k in daily guard deadline report terms relay ict ai-news-score ai-news-paper trend-gate; do
     systemctl stop "$NAME-$k.timer" 2>/dev/null || true
   done
   # A run that is going on finishes (up to five minutes) before its files change; one that is still going then is
@@ -222,13 +222,13 @@ main() {
   local busy tries
   for tries in $(seq 1 60); do
     busy=0
-    for k in daily guard deadline report terms relay ict ai-news-score ai-news-paper; do
+    for k in daily guard deadline report terms relay ict ai-news-score ai-news-paper trend-gate; do
       systemctl is-active --quiet "$NAME-$k.service" && busy=1
     done
     [ "$busy" -eq 0 ] && break
     sleep 5
   done
-  for k in daily guard deadline report terms relay ict ai-news-score ai-news-paper; do
+  for k in daily guard deadline report terms relay ict ai-news-score ai-news-paper trend-gate; do
     systemctl stop "$NAME-$k.service" 2>/dev/null || true
   done
   # An attempt to give the page its address that Caddy did not take is never repeated by the relay on its own;
@@ -296,7 +296,7 @@ main() {
   door_said="$("/usr/local/sbin/$NAME" chat-door --version "$TAG" 2>&1)" || door_ok=no
 
   systemctl daemon-reload
-  for k in daily guard deadline report terms relay ai-news-score ai-news-paper; do systemctl enable --now "$NAME-$k.timer" >/dev/null 2>&1 \
+  for k in daily guard deadline report terms relay ai-news-score ai-news-paper trend-gate; do systemctl enable --now "$NAME-$k.timer" >/dev/null 2>&1 \
     || die "Could not start the $NAME-$k timer; see: systemctl status $NAME-$k.timer"; done
   # The ICT test's units are installed and checked above; its timer runs only where it was switched on before ('$NAME ict enable' starts it).
   if [ "$ict_was_running" = yes ]; then
@@ -331,6 +331,13 @@ except ValueError:
   if [ "$mode" != "live" ]; then
     "/usr/local/sbin/$NAME" run-daily --allow-late >> "$log" 2>&1 \
       || die "$DISPLAY's first paper run did not finish; the details are in $log, and '$NAME run-daily --allow-late' shows why."
+  fi
+  # The trend gate test shows two lines from a test against the past. It needs no key and is made once: an update keeps
+  # the report, and a failure here (no internet, Hyperliquid busy) never stops the install; the page then says so.
+  if [ "$mode" != "live" ] && [ ! -s "$STATE/backtests/trend-gate-default.json" ]; then
+    echo "trend gate: the test against the past" >> "$log"
+    timeout 1200 "/usr/local/sbin/$NAME" backtest trend-gate --out-name trend-gate-default >> "$log" 2>&1 \
+      || say "The trend gate's test against the past could not be made now; the page says so until it is, and running the install line again tries it again."
   fi
   "/usr/local/sbin/$NAME" relay >/dev/null 2>&1 || true
   local channel

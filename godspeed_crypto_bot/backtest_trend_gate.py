@@ -242,7 +242,9 @@ def build_report(a, money, today):
                     "supply_read_on": tg.SUPPLY_READ_ON, "supply_source": tg.SUPPLY_SOURCE},
            "first_traded_day": a["first_traded"].isoformat() if a.get("first_traded") else None,
            "first_possible_day": a["first_possible"].isoformat(), "last_day": a["last"].isoformat(),
-           "history_gate": {"passed": ok, "judged": ok is not None, "line": gate_line}, "periods": {}}
+           "history_gate": {"passed": ok, "judged": ok is not None, "line": gate_line},
+           "summary_lines": [_summary_line(p) if not p["empty"] else f"{p['label'].capitalize()}: no days to test."
+                             for p in periods], "periods": {}}
     for p in periods:
         if p["empty"]:
             doc["periods"][p["key"]] = {"label": p["label"], "empty": True}

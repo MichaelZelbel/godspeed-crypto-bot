@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from . import config, news_book, records, strategy_file
+from . import config, news_book, records, strategy_file, trend_gate_book
 from .names import DISPLAY_NAME
 from .names import PAGE_DIR as PAGE_DIR_NAME
 
@@ -834,6 +834,61 @@ def ai_news_section(doc):
     return "".join(out)
 
 
+def trend_gate_load(cfg):
+    """The trend gate book's view from the records of ``cfg``'s database (read-only), or None without its tables."""
+    if cfg is None:
+        return None
+    db = _connect(cfg.db_path)
+    if db is None:
+        return None
+    try:
+        return trend_gate_book.snapshot_db(db, cfg.mode, cfg.network, cfg.state_path)
+    except sqlite3.Error:
+        return None
+    finally:
+        db.close()
+
+
+VERDICT_WORDS = {"collecting": "Still collecting days", "stay": "It stays", "stop": "It stops"}
+
+
+def trend_gate_section(doc):
+    """The page's section "Trend gate test", from ``trend_gate_book.snapshot_db``."""
+    if doc is None:
+        return ""
+    out = ['<h2 style="margin-top:44px">Trend gate test</h2>',
+           '<p class="small"><span class="badge">Practice with pretend money</span> A separate book that holds Bitcoin '
+           'and Ether together only when their last 28 days rank in the top third of everything seen so far, keeps '
+           'each purchase five days and otherwise stays in cash. It never borrows, never bets on falling and never '
+           'touches the account above.</p>']
+    if not doc.get("started"):
+        out.append(f'<p class="muted">{_esc(doc.get("note") or "The book has not run yet.")}</p>')
+        out.append(f'<p class="small muted">{_esc(doc["verdict_rule"])}</p>')
+        return "".join(out)
+    book, hold, mix = doc["book"], doc["hold"], doc.get("mix")
+    cls = "up" if book["result"] >= 0 else "down"
+    out.append(
+        '<div class="card"><div class="grid">'
+        f'<div><b>Days run</b>{doc["days_run"]}</div>'
+        f'<div><b>Return since {_esc(short_day(doc["start_day"]))}</b><span class="{cls}">{_esc(pct(book["result"]))}</span></div>'
+        f'<div><b>Worst fall from a high point</b>{_esc(pct(book["worst_fall"]))}</div>'
+        f'<div><b>Share of days invested</b>{book["invested"] * 100:.0f}%</div>'
+        f'<div><b>Holding Bitcoin and Ether, same days</b>{_esc(pct(hold["result"]))} (worst fall {_esc(pct(hold["worst_fall"]))})</div>'
+        f'<div><b>The unchanged daily mix, same days</b>{_esc(pct(mix["result"]) if mix else "too few days recorded")}</div>'
+        f'<div><b>Days toward the {doc["days_needed_for_verdict"]}-day verdict</b>{doc["days_toward_verdict"]}</div>'
+        f'<div><b>Days that ran late or were caught up</b>{doc["days_late"]} late, {doc["days_catch_up"]} caught up</div>'
+        '</div></div>')
+    out.append(f'<p><b>{_esc(VERDICT_WORDS[doc["verdict"]])}.</b> {_esc(doc["verdict_reason"])}</p>')
+    hist = doc["history"]
+    out.append('<h3>The test against the past</h3>')
+    if hist["available"]:
+        out.append("".join(f'<p class="small">{_esc(x)}</p>' for x in hist["lines"]))
+    else:
+        out.append(f'<p class="small muted">{_esc(hist["note"])}</p>')
+    out.append(f'<p class="small muted">{_esc(doc["verdict_rule"])}</p>')
+    return "".join(out)
+
+
 EXPLAIN = (
     '<details class="card"><summary>What the words mean</summary>'
     '<p class="small"><b>Perpetual contract:</b> a bet on a coin\'s price without owning the coin. A bet on rising '
@@ -1024,7 +1079,7 @@ def explain(strategy, cfg=None):
     return EXPLAIN.replace("{strategy_paragraph}", STRATEGY_PARAGRAPHS[strategy])
 
 
-def render(main, practice=None, now=None, ict_view=None, ict_cfg=None, ai_news=None):
+def render(main, practice=None, now=None, ict_view=None, ict_cfg=None, ai_news=None, trend_gate=None):
     now = now or datetime.now(timezone.utc)
     body = ['<main>', f'<h1>{_esc(DISPLAY_NAME)}</h1>',
             f'<p class="muted">How {_esc(DISPLAY_NAME)} is doing, refreshed after every daily run '
@@ -1053,6 +1108,8 @@ def render(main, practice=None, now=None, ict_view=None, ict_cfg=None, ai_news=N
             body += ["<h3>Its safety checks and alerts</h3>", safety_section(practice)]
     if ai_news is not None:
         body.append(ai_news_section(ai_news))
+    if trend_gate is not None:
+        body.append(trend_gate_section(trend_gate))
     if ict_cfg is not None and (ict_view is not None or ict_cfg.ict.enabled):
         body.append(ict_section(ict_view, ict_cfg, main))
     body.append(f'<footer>Refreshed {_esc(when(now.timestamp()))}. {_esc(times_note())} '
@@ -1100,7 +1157,8 @@ def refresh(main_cfg=None, practice_cfg=None, out_dir=None, now=None):
     practice = load_track(p, "practice") if p is not None else None
     view = ict_load(m) if m is not None else None  # the ICT test is set in the main configuration
     ai_news = ai_news_load(m)
-    return write(out_dir or PAGE_DIR, render(main, practice, now, view, m, ai_news))
+    trend_gate = trend_gate_load(m)
+    return write(out_dir or PAGE_DIR, render(main, practice, now, view, m, ai_news, trend_gate))
 
 
 def url(cfg=None):

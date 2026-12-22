@@ -1,0 +1,177 @@
+"""The trend gate test as the owner meets it: the status, the page, the weekly report, the two units, the installer
+and the uninstaller. A fixture book (the twelve-day sequence of test_trend_gate_book) and a fixture report of the test
+against the past stand in for the real ones; nothing here reaches a network."""
+
+import json
+import re
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from godspeed_crypto_bot import bot, config, page, records, report, uninstall
+from godspeed_crypto_bot import trend_gate_book as book
+
+from .test_trend_gate_book import ALL_DAYS, START, run_daily
+
+ROOT = Path(__file__).parents[1]
+LINES = ["The paper's own years, 2021-03-01 to 2023-08-28: the rule +20.0% a year, Sharpe 1.10, worst fall -30.0%, "
+         "invested 40% of the time; holding +15.0% a year, Sharpe 0.80, worst fall -70.0%.",
+         "Years the paper never saw, 2023-09-01 to 2026-12-21: the rule +25.0% a year, Sharpe 1.20, worst fall "
+         "-25.0%, invested 45% of the time; holding +30.0% a year, Sharpe 0.90, worst fall -60.0%."]
+
+
+def make(tmp_path, report_file=True):
+    cfg = config.Config(state_dir=str(tmp_path), relay_dir=str(tmp_path / "relay"), mode="paper").validate()
+    st = records.Store(cfg.db_path, "paper", "mainnet")
+    run_daily(st)
+    if report_file:
+        folder = tmp_path / "backtests"
+        folder.mkdir()
+        (folder / f"{book.HISTORY_REPORT}.json").write_text(
+            json.dumps({"summary_lines": LINES, "history_gate": {"line": "The history gate passed."}}), encoding="utf-8")
+    return cfg, st
+
+
+def test_status_gains_the_trend_gate_section_with_every_number_and_a_collecting_verdict(tmp_path):
+    cfg, st = make(tmp_path)
+    doc = bot.status(cfg, st)["trend_gate"]
+    assert doc["started"] and doc["days_run"] == 12 and doc["days_toward_verdict"] == 12
+    assert doc["verdict"] == "collecting" and "12 of 90" in doc["verdict_reason"]
+    assert {"result", "worst_fall", "invested"} <= set(doc["book"]) and {"result", "worst_fall"} <= set(doc["hold"])
+    assert 0.0 <= doc["book"]["invested"] <= 1.0
+    assert doc["days_late"] == 0 and doc["days_catch_up"] == 0 and doc["verdict_gap_limit_pp"] == 0.25
+    assert doc["history"]["available"] and doc["history"]["lines"] == LINES
+    json.dumps(doc)
+
+
+def test_the_verdict_follows_the_plan_after_ninety_days_and_never_before():
+    assert book._verdict(89, -0.1, -0.5, 0.0)[0] == "collecting"
+    assert book._verdict(90, -0.3, -0.3, 0.25)[0] == "stay"  # no deeper, and exactly at the limit
+    assert book._verdict(90, -0.1, -0.5, 0.0)[0] == "stay"
+    state, why = book._verdict(90, -0.31, -0.3, 0.0)
+    assert state == "stop" and "deeper than holding's" in why
+    state, why = book._verdict(90, -0.1, -0.5, 0.26)
+    assert state == "stop" and "0.26 percentage points" in why
+    state, why = book._verdict(120, -0.5, -0.1, 3.0)
+    assert state == "stop" and "deeper" in why and "3.00 percentage points" in why
+
+
+def test_the_verdict_state_in_status_reads_the_books_own_numbers(tmp_path, monkeypatch):
+    cfg, st = make(tmp_path)
+    monkeypatch.setattr(book, "VERDICT_DAYS", 12)
+    doc = book.status(st)
+    expected = "stay" if doc["book"]["worst_fall"] >= doc["hold"]["worst_fall"] and doc["verdict_gap_pp"] <= 0.25 else "stop"
+    assert doc["verdict"] == expected
+
+
+def test_the_mix_is_read_from_its_own_records_over_the_same_days(tmp_path):
+    cfg, st = make(tmp_path)
+    assert book.status(st)["mix"] is None  # the mix has no recorded days
+    first, last = ALL_DAYS[START], ALL_DAYS[START + 11]
+    st.put_equity(ALL_DAYS[START - 3], "account", 500.0)  # before the book started: not counted
+    for k in range(START, START + 12):
+        st.put_equity(ALL_DAYS[k], "account", 1000.0 + 10 * (k - START))
+    mix = book.status(st)["mix"]
+    assert mix["first_day"] == str(first) and mix["last_day"] == str(last) and mix["days"] == 12
+    assert mix["result"] == pytest.approx(110.0 / 1000.0)
+
+
+def test_a_book_that_has_not_started_says_so_and_still_states_the_rule(tmp_path):
+    cfg = config.Config(state_dir=str(tmp_path), relay_dir=str(tmp_path / "relay")).validate()
+    st = records.Store(cfg.db_path, "paper", "mainnet")
+    doc = book.snapshot(st, cfg.state_path)
+    assert doc["started"] is False and doc["verdict"] == "collecting" and doc["verdict_rule"]
+    html = page.trend_gate_section(doc)
+    assert "Practice with pretend money" in html and "has not run yet" in html
+    assert "has not run yet" in "\n".join(report._trend_gate_lines(doc))
+
+
+def test_the_page_shows_the_section_in_plain_words(tmp_path):
+    cfg, st = make(tmp_path)
+    st.put_equity(ALL_DAYS[START], "account", 1000.0)
+    st.put_equity(ALL_DAYS[START + 11], "account", 1100.0)
+    html = page.trend_gate_section(page.trend_gate_load(cfg))
+    assert "Trend gate test" in html
+    assert html.index("Practice with pretend money") < html.index("Days run")
+    for words in ("Return since", "Worst fall from a high point", "Share of days invested",
+                  "Holding Bitcoin and Ether, same days", "The unchanged daily mix, same days", "+10.00%",
+                  "Days toward the 90-day verdict", "late", "caught up", "Still collecting days", "The test against the past",
+                  "Years the paper never saw", "within 0.25 percentage points"):
+        assert words in html, words
+    full = page.render(None, trend_gate=page.trend_gate_load(cfg))
+    assert "Trend gate test" in full and "Practice with pretend money" in full
+
+
+def test_the_page_says_plainly_when_the_test_against_the_past_is_missing_and_never_fakes_numbers(tmp_path):
+    cfg, st = make(tmp_path, report_file=False)
+    html = page.trend_gate_section(page.trend_gate_load(cfg))
+    assert "has not been run on this server yet" in html and "Sharpe" not in html
+    (tmp_path / "backtests").mkdir()
+    (tmp_path / "backtests" / f"{book.HISTORY_REPORT}.json").write_text("not json", encoding="utf-8")
+    assert "has not been run on this server yet" in page.trend_gate_section(page.trend_gate_load(cfg))
+
+
+def test_a_database_without_the_books_tables_shows_no_section(tmp_path):
+    import sqlite3
+
+    cfg = config.Config(state_dir=str(tmp_path), relay_dir=str(tmp_path / "relay")).validate()
+    sqlite3.connect(cfg.db_path).close()  # an empty database, as an older candidate's would lack the tables
+    assert page.trend_gate_load(cfg) is None and page.trend_gate_section(None) == ""
+
+
+def test_the_weekly_report_carries_the_section_and_its_json(tmp_path):
+    cfg, st = make(tmp_path)
+    text = "\n".join(report._trend_gate_lines(bot.status(cfg, st)["trend_gate"]))
+    assert text.splitlines()[:3] == ["## Trend gate test", "", "Practice with pretend money."]
+    for words in ("Days run: 12", "Return:", "worst fall", "Over the same days: holding", "Days toward the 90-day verdict: 12",
+                  "Days that ran late: 0", "Verdict: collecting", LINES[0], LINES[1], "The rule: After 90 days"):
+        assert words in text, words
+    path, md = report.weekly(cfg, st, today=date(2026, 4, 1), out_dir=tmp_path / "reports")
+    assert "## Trend gate test" in md
+    saved = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    assert saved["trend_gate"]["days_run"] == 12 and saved["trend_gate"]["history"]["lines"] == LINES
+
+
+def test_the_units_run_as_the_bots_user_with_the_news_papers_hardening_and_no_credential():
+    svc = (ROOT / "deploy/templates/trend-gate.service").read_text(encoding="utf-8")
+    news = (ROOT / "deploy/templates/ai-news-paper.service").read_text(encoding="utf-8")
+    timer = (ROOT / "deploy/templates/trend-gate.timer").read_text(encoding="utf-8")
+    for line in ("User=@NAME@", "Group=@NAME@", "NoNewPrivileges=true", "PrivateTmp=true", "ProtectHome=true",
+                 "ProtectSystem=strict", "ProtectKernelTunables=true", "ProtectControlGroups=true",
+                 "ReadWritePaths=@STATE@", "ReadWritePaths=-@PAGE@", "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+                 "MemoryMax=768M", "CPUQuota=50%", "UMask=0077"):
+        assert line in svc.splitlines() and line in news.splitlines(), line
+    assert "After=network-online.target @NAME@-daily.service" in svc
+    assert "ExecStart=@CODE@/.venv/bin/python -m godspeed_crypto_bot.cli trend-gate run" in svc
+    assert int(re.search(r"^TimeoutStartSec=(\d+)", svc, re.M).group(1)) >= 900
+    assert not re.search(r"ImportCredential|LoadCredential|SetCredential|^Environment=.*(KEY|SECRET|TOKEN)", svc, re.M)
+    assert "OnCalendar=*-*-* 00:05:00 UTC" in timer and "AccuracySec=1s" in timer and "Persistent=true" in timer
+    assert "Unit=@NAME@-trend-gate.service" in timer and "WantedBy=timers.target" in timer
+
+
+def test_by_hand_runs_of_the_book_get_no_credential_either():
+    wrapper = (ROOT / "deploy/templates/wrapper").read_text(encoding="utf-8")
+    block = wrapper.split('if [ -n "$trend_gate" ]; then', 1)[1].split("fi", 1)[0]
+    assert "-p User=@NAME@" in block and "ImportCredential" not in block and "ProtectHome=true" in block
+
+
+def test_the_installer_installs_starts_stops_and_makes_the_report_once_and_the_uninstaller_removes_the_units():
+    installer = (ROOT / "install.sh").read_text(encoding="utf-8")
+    assert installer.count("ai-news-score ai-news-paper trend-gate") == 4  # stop timers, wait, stop services, enable
+    assert 'for k in daily guard deadline report terms relay ai-news-score ai-news-paper trend-gate; do systemctl enable --now' in installer
+    assert '"$CODE"/deploy/templates/*.service' in installer  # every template is rendered, so both new units are
+    assert "backtest trend-gate --out-name trend-gate-default" in installer
+    assert '[ ! -s "$STATE/backtests/trend-gate-default.json" ]' in installer  # an update keeps the report
+    assert 'if [ "$mode" != "live" ] && [ ! -s "$STATE/backtests/trend-gate-default.json" ]' in installer  # never on a live bot
+    assert "trend-gate" in uninstall.UNIT_KINDS
+    # nothing else of the other tests' units or settings moved
+    assert {"daily", "guard", "deadline", "report", "terms", "relay", "ict", "ai-news-score", "ai-news-paper"} <= set(
+        uninstall.UNIT_KINDS)
+    assert "trend-gate" in (ROOT / "tests/test_install.sh").read_text(encoding="utf-8")
+
+
+def test_the_installers_report_name_is_the_one_the_page_reads_and_the_command_accepts():
+    from godspeed_crypto_bot import cli
+
+    assert cli._report_name(book.HISTORY_REPORT) == "trend-gate-default"

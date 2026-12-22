@@ -36,6 +36,7 @@ import json
 import math
 import time
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 from . import trend_gate as tg
 
@@ -45,6 +46,10 @@ GAP_LIMIT_PP = 0.25
 FRESH_MINUTES = 30
 FRESH_BAND = 0.02
 SETTLEMENTS = 24
+HISTORY_REPORT = "trend-gate-default"  # the name the installer gives the history test's report (default window)
+VERDICT_RULE = ("After 90 days it stays only if its worst fall is no deeper than holding's over the same days and, "
+                "on every day, its result is within 0.25 percentage points of what the test against the past gives "
+                "for that day; otherwise it stops.")
 
 
 class BookError(ValueError):
@@ -183,14 +188,48 @@ def run(store, days, closes, funding, mids, today, money=MONEY, read_at=None):
     return booked
 
 
+def _mix_return(db, mode, network, first_day, last_day):
+    """The unchanged daily mix's return over the book's days, from the mix's own records (its account's value on each
+    closed day): from the first day it has a value on or after the book's first day to the last on or before the
+    book's last. None when the mix has fewer than two such days."""
+    rows = db.execute("SELECT day, equity FROM equity WHERE mode=? AND network=? AND book='account' AND day>=? "
+                      "AND day<=? ORDER BY day", (mode, network, str(first_day), str(last_day))).fetchall()
+    if len(rows) < 2 or not rows[0]["equity"]:
+        return None
+    return {"result": rows[-1]["equity"] / rows[0]["equity"] - 1, "first_day": rows[0]["day"],
+            "last_day": rows[-1]["day"], "days": len(rows)}
+
+
+def _verdict(toward, book_fall, hold_fall, gap):
+    """(state, one plain sentence): collecting before 90 days, then stay or stop by the plan's rule."""
+    if toward < VERDICT_DAYS:
+        return "collecting", f"{toward} of {VERDICT_DAYS} days: no verdict before {VERDICT_DAYS} days."
+    shallower = book_fall >= hold_fall
+    close = gap <= GAP_LIMIT_PP
+    if shallower and close:
+        return "stay", "Its worst fall is no deeper than holding's, and every day matched the test against the past."
+    reasons = []
+    if not shallower:
+        reasons.append("its worst fall was deeper than holding's")
+    if not close:
+        reasons.append(f"one day's result was {gap:.2f} percentage points away from the test against the past "
+                       f"(the limit is {GAP_LIMIT_PP:g})")
+    return "stop", "It stops: " + " and ".join(reasons) + "."
+
+
 def status(store):
     """The book in plain JSON-able form, from the records alone."""
-    st = store.db.execute("SELECT * FROM trend_gate_state WHERE id=1").fetchone()
+    return status_db(store.db, store.mode, store.network)
+
+
+def status_db(db, mode, network):
+    st = db.execute("SELECT * FROM trend_gate_state WHERE id=1").fetchone()
     if st is None:
         return {"started": False, "days_run": 0, "days_toward_verdict": 0, "days_needed_for_verdict": VERDICT_DAYS,
+                "verdict": "collecting", "verdict_rule": VERDICT_RULE,
                 "note": "The book has not run yet: it starts on the first closed day after the first run."}
     money = st["starting_capital"]
-    rows = store.db.execute("SELECT * FROM trend_gate_days ORDER BY day").fetchall()
+    rows = db.execute("SELECT * FROM trend_gate_days ORDER BY day").fetchall()
     last = rows[-1]
     first_day, last_day = date.fromisoformat(st["start_day"]), date.fromisoformat(last["day"])
     prev_book = prev_replay = money
@@ -208,12 +247,17 @@ def status(store):
         for key, col in (("book", "equity"), ("hold", "hold_equity"), ("replay", "replay_equity")):
             peak[key] = max(peak[key], r[col])
             worst[key] = min(worst[key], r[col] / peak[key] - 1)
+    toward = (last_day - first_day).days + 1
+    state, reason = _verdict(toward, worst["book"], worst["hold"], verdict_gap)
     return {
+        "verdict": state, "verdict_reason": reason, "verdict_rule": VERDICT_RULE,
+        "mix": _mix_return(db, mode, network, first_day, last_day),
         "started": True, "start_day": st["start_day"], "starting_money": money, "last_day": last["day"],
-        "days_run": len(rows), "days_toward_verdict": (last_day - first_day).days + 1,
+        "days_run": len(rows), "days_toward_verdict": toward,
         "days_needed_for_verdict": VERDICT_DAYS,
         "book": {**line(last["equity"], last["exposure"]), "gate": bool(last["gate"]), "rank": last["rank"],
-                 "r28": last["r28"], "targets": json.loads(last["targets"]), "worst_fall": worst["book"],
+                 "r28": last["r28"], "invested": sum(r["exposure"] for r in rows) / len(rows),
+                 "targets": json.loads(last["targets"]), "worst_fall": worst["book"],
                  "last_fill": {"late": bool(last["late"]), "catch_up": bool(last["catch_up"]),
                                "mids": json.loads(last["mids"]) if last["mids"] else None,
                                "mid_read_at": last["mid_read_at"], "closes": json.loads(last["closes"])}},
@@ -232,4 +276,28 @@ def status(store):
     }
 
 
-__all__ = ["BookError", "MONEY", "run", "status"]
+def history(state_path):
+    """The two period lines of the server's own default-window test against the past, read from the report the
+    installer made. Never invents numbers: a missing or unreadable report gives one plain line saying so."""
+    path = Path(state_path) / "backtests" / f"{HISTORY_REPORT}.json"
+    missing = {"available": False, "lines": [], "gate_line": None,
+               "note": "The test against the past has not been run on this server yet, so there is nothing to show."}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        lines = [str(x) for x in doc["summary_lines"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        return missing
+    if not lines:
+        return missing
+    return {"available": True, "lines": lines, "gate_line": (doc.get("history_gate") or {}).get("line"), "note": None}
+
+
+def snapshot_db(db, mode, network, state_path):
+    return {**status_db(db, mode, network), "history": history(state_path)}
+
+
+def snapshot(store, state_path):
+    return snapshot_db(store.db, store.mode, store.network, state_path)
+
+
+__all__ = ["BookError", "MONEY", "history", "run", "snapshot", "snapshot_db", "status", "status_db"]

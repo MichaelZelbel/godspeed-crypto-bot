@@ -546,7 +546,8 @@ def main(argv=None):
         ict_changed = args.command == "ict" and isinstance(rec["outcome"], dict) and (
             rec["outcome"].get("steps") or rec["outcome"].get("new_setups"))
         news_changed = args.command == "ai-news" and args.action == "run"
-        if args.command in REFRESHES or news_changed or ict_changed or (
+        trend_changed = args.command == "trend-gate" and args.action == "run"
+        if args.command in REFRESHES or news_changed or trend_changed or ict_changed or (
                 before is not None and _activity(cfg, store) != before):
             page.auto_refresh()
         return code
@@ -570,7 +571,7 @@ def _trend_gate(args, cfg, store):
     """`trend-gate run` books every closed day after the last booked one (prices are public, mainnet, no key);
     `trend-gate status` only reads the records."""
     if args.action == "status":
-        return trend_gate_book.status(store)
+        return trend_gate_book.snapshot(store, cfg.state_path)
     now = _utc_now()
     today = now.date()
     last_day = today - timedelta(days=1)

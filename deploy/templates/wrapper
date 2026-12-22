@@ -14,6 +14,7 @@ STATE=@STATE@
 PY="$CODE/.venv/bin/python"
 prev=""
 ai_news=""
+trend_gate=""
 for a in "$@"; do
   case "$a" in
     keygen|relay|uninstall|go-live|configure|eligibility|strategy|chat-door)
@@ -26,6 +27,7 @@ for a in "$@"; do
   case "$prev:$a" in
     ai-news:collect-score) ai_news="collect-score" ;;
     ai-news:r?n) ai_news="run" ;;
+    trend-gate:run|trend-gate:status) trend_gate="yes" ;;
   esac
   prev="$a"
 done
@@ -38,6 +40,14 @@ if [ "$ai_news" = "collect-score" ]; then
     -p InaccessiblePaths=/etc/credstore.encrypted -p ReadWritePaths="$STATE" \
     -p ReadWritePaths="@GODSPEED@/.godspeed" @ASSISTANT_HOME_TRANSIENT@ -p UMask=0007 \
     -p RestrictAddressFamilies="AF_INET AF_INET6 AF_UNIX" -p MemoryMax=768M -p CPUQuota=50% \
+    "$PY" -m godspeed_crypto_bot.cli "$@"
+fi
+if [ -n "$trend_gate" ]; then  # the trend gate's practice book: public prices only, so no credential is given to it
+  exec systemd-run --quiet --wait --pipe --collect --service-type=exec \
+    -p User=@NAME@ -p Group=@NAME@ \
+    -p WorkingDirectory="$STATE" -p Environment=PYTHONPATH="$CODE" \
+    -p NoNewPrivileges=true -p PrivateTmp=true -p ProtectHome=true -p ProtectSystem=strict \
+    -p ReadWritePaths="$STATE" -p ReadWritePaths="-@PAGE@" -p UMask=0077 \
     "$PY" -m godspeed_crypto_bot.cli "$@"
 fi
 if [ "$ai_news" = "run" ]; then

@@ -258,6 +258,7 @@ def test_recorded_responses_give_a_known_report_split_at_2023_09_01(tmp_path, do
     rep = json.loads(js.read_text(encoding="utf-8"))
     assert md.read_text(encoding="utf-8") == text and md.parent == tmp_path / "state" / "backtests"
     assert text.splitlines()[0] == btg.FIRST_LINE == rep["first_line"] == "A test against the past, not a forecast."
+    assert len(rep["summary_lines"]) == 2 and all(f"- {line}" in text for line in rep["summary_lines"])
     paper, unseen = rep["periods"]["paper"], rep["periods"]["unseen"]
     assert paper["label"] == "the paper's own years" and unseen["label"] == "years the paper never saw"
     assert (paper["start"], paper["end"]) == (rep["first_possible_day"], "2023-08-28")
