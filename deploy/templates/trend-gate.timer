@@ -1,0 +1,13 @@
+[Unit]
+Description=@DISPLAY@: the trend gate practice book, daily just after the daily run (timer)
+
+[Timer]
+# The book fills at the price it reads at run time only within 30 minutes after the daily close (00:00 UTC); the daily run
+# starts at 00:02 and takes seconds, so this starts three minutes later.
+OnCalendar=*-*-* 00:05:00 UTC
+AccuracySec=1s
+Persistent=true
+Unit=@NAME@-trend-gate.service
+
+[Install]
+WantedBy=timers.target

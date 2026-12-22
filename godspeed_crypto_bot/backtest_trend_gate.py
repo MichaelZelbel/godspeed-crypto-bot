@@ -4,9 +4,9 @@ Public market data only (daily candles and hourly funding through venue/hyperliq
 never a key, any mode. It tests exactly the rule in trend_gate.py: there is no option that changes the look-back, the
 holding period, the tercile, the 365-value minimum or the coins, and no search over settings.
 
-The report keeps two periods apart, "the paper's own years" (the first day the gate can be on, to 2023-08-28) and
-"years the paper never saw" (2023-09-01 to the last closed day), each against holding the same market all the time
-with the same costs, once with the bot's fee, slippage and funding and once with the paper's 15 bps cost. Each period
+The report keeps two periods apart, "the study's own years" (the first day the gate can be on, to 2023-08-28) and
+"years the study never saw" (2023-09-01 to the last closed day), each against holding the same market all the time
+with the same costs, once with the bot's fee, slippage and funding and once with the study's 15 bps cost. Each period
 is walked on its own: money starts in cash on its first day, holding buys on that day. The rank always uses the whole
 history before the day. A report is written only when the whole test ran; a failure midway leaves none.
 """
@@ -28,7 +28,79 @@ FIRST_LINE = "A test against the past, not a forecast."
 DEFAULT_MONEY = 2000.0
 PAPER_END = date(2023, 8, 28)
 UNSEEN_START = date(2023, 9, 1)
-PERIODS = (("the paper's own years", "paper"), ("years the paper never saw", "unseen"))
+PERIODS = (("the study's own years", "paper"), ("years the study never saw", "unseen"))
+
+
+class GentleMarket:
+    """The market the history build reads through: the same Hyperliquid data, fetched without a burst.
+
+    The build runs from the server's address that the ICT test reads mainnet from every minute, so it pauses between
+    pages, waits out an HTTP 429 with a growing delay, and keeps every full page of funding it has fetched in a file, so
+    a build that was throttled midway goes on from there the next time instead of asking for a coin's whole span again.
+    Only the history build uses it; the ICT test and the guard keep their own paths. Everything it returns is the data
+    the plain market returns."""
+
+    PAUSE = 1.5
+    RATE_ATTEMPTS = 8
+    PAGE = 500
+
+    def __init__(self, market, folder, sleep=time.sleep, pause=None):
+        self._market, self._folder, self._sleep = market, Path(folder), sleep
+        self._pause = self.PAUSE if pause is None else pause
+
+    def __getattr__(self, name):
+        return getattr(self._market, name)
+
+    def _call(self, fn, *args):
+        delay = 5.0
+        for k in range(self.RATE_ATTEMPTS):
+            try:
+                return fn(*args)
+            except Exception as exc:  # noqa: BLE001 - only "too many requests" is waited out
+                if getattr(exc, "status_code", None) != 429 or k == self.RATE_ATTEMPTS - 1:
+                    raise
+                self._sleep(delay)
+                delay = min(delay * 2, 120.0)
+        raise AssertionError("unreachable")
+
+    def daily_candles(self, inst, start, end):
+        self._sleep(self._pause)
+        return self._call(self._market.daily_candles, inst, start, end)
+
+    def funding_history(self, coin, start_ms, end_ms):
+        path = self._folder / f"funding-pages-{coin}.json"
+        doc = {}
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        if doc.get("start") != start_ms or not isinstance(doc.get("rows"), list):
+            doc = {"start": start_ms, "cursor": start_ms, "rows": []}
+        out = [(int(t), float(r)) for t, r in doc["rows"]]
+        cursor = int(doc["cursor"])
+        while cursor < end_ms:
+            self._sleep(self._pause)
+            rows = self._call(self._market._retry, self._market.info.funding_history, coin, cursor, end_ms)
+            if not rows:
+                break
+            page = [(int(r["time"]), float(r["fundingRate"])) for r in rows]
+            out.extend(page)
+            last = page[-1][0]
+            if len(rows) < self.PAGE or last + 1 <= cursor:
+                break
+            cursor = last + 1  # a full page: kept, so a later build goes on from here
+            self._folder.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps({"start": start_ms, "cursor": cursor, "rows": [list(x) for x in out]}),
+                           encoding="utf-8")
+            os.replace(tmp, path)
+        path.unlink(missing_ok=True)  # the whole span is in hand: the price cache keeps it from here
+        seen, unique = set(), []
+        for t, r in sorted(out):
+            if t not in seen:
+                seen.add(t)
+                unique.append((t, r))
+        return unique
 
 
 def _pct(x, digits=1):
@@ -51,7 +123,7 @@ def load_closes(cache, market, last_day):
     """(days, closes, first_traded): every closed day Hyperliquid has a daily candle for in both coins, from the first
     such day through ``last_day``, no gaps; and the first day both coins actually traded there. Hyperliquid's candles
     begin on 2020-08-19, years before its perpetuals did: those first days have prices but no trades, and they are used
-    (the paper's own years need them) and said so in the report."""
+    (the study's own years need them) and said so in the report."""
     insts = market.instruments()
     candles, traded = {}, {}
     for coin in tg.COINS:
@@ -150,13 +222,13 @@ def _verdict(periods, last):
     better_fall = r.worst_fall > h.worst_fall
     ok = better_sharpe and better_fall
     if ok:
-        line = ("The history gate passed: on the years the paper never saw, after the bot's costs and funding, the "
+        line = ("The history gate passed: on the years the study never saw, after the bot's costs and funding, the "
                 f"rule beat holding on both the Sharpe ratio ({_num(r.sharpe)} against {_num(h.sharpe)}) and the "
                 f"worst fall ({_pct(r.worst_fall)} against {_pct(h.worst_fall)}).")
     else:
         failed = [name for name, good in (("the Sharpe ratio", better_sharpe), ("the worst fall", better_fall))
                   if not good]
-        line = ("The history gate did not pass: on the years the paper never saw, after the bot's costs and funding, "
+        line = ("The history gate did not pass: on the years the study never saw, after the bot's costs and funding, "
                 f"the rule did not beat holding on {' and '.join(failed)} (Sharpe {_num(r.sharpe)} against "
                 f"{_num(h.sharpe)}, worst fall {_pct(r.worst_fall)} against {_pct(h.worst_fall)}).")
     return ok, line
@@ -164,9 +236,9 @@ def _verdict(periods, last):
 
 def _summary_line(p, cname="bot"):
     r, h = p["res"][(cname, "rule")][1], p["res"][(cname, "hold")][1]
-    return (f"{p['label'].capitalize()}, {p['start']} to {p['end']}: the rule {_pct(r.per_year)} a year, Sharpe "
-            f"{_num(r.sharpe)}, worst fall {_pct(r.worst_fall)}, invested {_share(r.invested)} of the time; holding "
-            f"{_pct(h.per_year)} a year, Sharpe {_num(h.sharpe)}, worst fall {_pct(h.worst_fall)}.")
+    return (f"{p['label'].capitalize()}, {p['start']} to {p['end']}: the rule {_pct(r.per_year)} a year, return for the "
+            f"risk taken {_num(r.sharpe)}, worst fall {_pct(r.worst_fall)}, invested {_share(r.invested)} of the time; holding "
+            f"{_pct(h.per_year)} a year, return for the risk taken {_num(h.sharpe)}, worst fall {_pct(h.worst_fall)}.")
 
 
 def _funding_note(p):
@@ -202,7 +274,7 @@ def build_report(a, money, today):
             continue
         lines += [f"## {p['label'].capitalize()}: {p['start']} to {p['end']} ({p['days']} days)", ""]
         for cname, title in (("bot", "With the bot's costs and Hyperliquid funding"),
-                             ("paper_cost", "With the paper's 15 bps cost on every traded amount, no funding")):
+                             ("paper_cost", "With the study's 15 bps cost on every traded amount, no funding")):
             r, h = p["res"][(cname, "rule")][1], p["res"][(cname, "hold")][1]
             lines += [f"### {title}", "",
                       f"- Return: rule {_pct(r.result)} ({_pct(r.per_year)} a year), holding {_pct(h.result)} "
@@ -242,7 +314,9 @@ def build_report(a, money, today):
                     "supply_read_on": tg.SUPPLY_READ_ON, "supply_source": tg.SUPPLY_SOURCE},
            "first_traded_day": a["first_traded"].isoformat() if a.get("first_traded") else None,
            "first_possible_day": a["first_possible"].isoformat(), "last_day": a["last"].isoformat(),
-           "history_gate": {"passed": ok, "judged": ok is not None, "line": gate_line}, "periods": {}}
+           "history_gate": {"passed": ok, "judged": ok is not None, "line": gate_line},
+           "summary_lines": [_summary_line(p) if not p["empty"] else f"{p['label'].capitalize()}: no days to test."
+                             for p in periods], "periods": {}}
     for p in periods:
         if p["empty"]:
             doc["periods"][p["key"]] = {"label": p["label"], "empty": True}
@@ -309,4 +383,4 @@ def run(cfg, start=None, end=None, money=DEFAULT_MONEY, market=None, today=None,
     return base.with_suffix(".md"), base.with_suffix(".json"), text
 
 
-__all__ = ["FIRST_LINE", "analyse", "build_report", "load_closes", "run"]
+__all__ = ["FIRST_LINE", "GentleMarket", "analyse", "build_report", "load_closes", "run"]

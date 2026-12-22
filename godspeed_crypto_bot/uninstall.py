@@ -19,7 +19,7 @@ from . import chat_door, config, godspeed
 from .names import CODE_DIR, CONFIG_DIR, DISPLAY_NAME, NAME, PAGE_DIR, STATE_DIR
 
 UNIT_KINDS = ("daily", "guard", "deadline", "report", "terms", "relay", "ict", "ai-news-score",
-              "ai-news-paper")
+              "ai-news-paper", "trend-gate")
 SYSTEMD_DIR = "/etc/systemd/system"
 WRAPPER = f"/usr/local/sbin/{NAME}"
 CREDSTORE = "/etc/credstore.encrypted"

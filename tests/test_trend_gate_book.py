@@ -525,6 +525,7 @@ def command(tmp_path, monkeypatch, market, when, expect=0):
     factory.RETRIES = []
     monkeypatch.setattr(cli, "HyperliquidMarketData", factory)
     monkeypatch.setattr(cli, "_utc_now", Clock(when))
+    monkeypatch.setattr(cli, "_history_report", lambda cfg, market: "kept")  # the history test has its own tests
     return cli.main(["--state-dir", str(tmp_path), "trend-gate", "run"])
 
 
