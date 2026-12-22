@@ -236,6 +236,7 @@ On the server everything goes through `/usr/local/sbin/godspeed-crypto-bot`:
     godspeed-crypto-bot keygen --network mainnet|testnet [--replace] | go-live | account-mode
     godspeed-crypto-bot halt [--reason R] | resume | flatten --yes [--reason R]
     godspeed-crypto-bot backtest ict [--candles 5m|15m] [--money USDC] [--start ...] [--end ...] [--json]
+    godspeed-crypto-bot backtest trend-gate [--money USDC] [--start ...] [--end ...] [--json]   # the 28-day trend gate against holding, public data only
     godspeed-crypto-bot ict enable [--capital USDC] | ict disable | ict run
     godspeed-crypto-bot run-daily [--allow-late] | guard | check-deadline | terms-check | terms-accept
     godspeed-crypto-bot export [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--out FILE]
