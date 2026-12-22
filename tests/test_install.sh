@@ -188,7 +188,6 @@ grep -q "^User=$NAME" /etc/systemd/system/$NAME-trend-gate.service \
   && ! grep -q "ImportCredential" /etc/systemd/system/$NAME-trend-gate.service \
   && grep -q "^OnCalendar=\*-\*-\* 00:05:00 UTC" /etc/systemd/system/$NAME-trend-gate.timer \
   && pass "trend gate run is unprivileged, at 00:05 UTC, and receives no credential" || fail "trend gate unit"
-check "the trend gate's test against the past was made once, for the page" test -s "$STATE/backtests/trend-gate-default.json"
 systemctl cat "$NAME-relay.service" | grep -q "ExecStart=.*cli relay" && pass "relay unit runs the relay" || fail "relay unit"
 
 echo "== running it again is the update"

@@ -332,13 +332,6 @@ except ValueError:
     "/usr/local/sbin/$NAME" run-daily --allow-late >> "$log" 2>&1 \
       || die "$DISPLAY's first paper run did not finish; the details are in $log, and '$NAME run-daily --allow-late' shows why."
   fi
-  # The trend gate test shows two lines from a test against the past. It needs no key and is made once: an update keeps
-  # the report, and a failure here (no internet, Hyperliquid busy) never stops the install; the page then says so.
-  if [ "$mode" != "live" ] && [ ! -s "$STATE/backtests/trend-gate-default.json" ]; then
-    echo "trend gate: the test against the past" >> "$log"
-    timeout 1200 "/usr/local/sbin/$NAME" backtest trend-gate --out-name trend-gate-default >> "$log" 2>&1 \
-      || say "The trend gate's test against the past could not be made now; the page says so until it is, and running the install line again tries it again."
-  fi
   "/usr/local/sbin/$NAME" relay >/dev/null 2>&1 || true
   local channel
   channel="$("$CODE/.venv/bin/python" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("channel"))' "$RELAY/relay-status.json" 2>/dev/null || echo unknown)"

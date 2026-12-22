@@ -94,7 +94,8 @@ def _compact(cmd, result):
     if not isinstance(result, dict):
         return result
     if cmd == "trend-gate":
-        return {k: result.get(k) for k in ("booked", "last_day", "days_run", "days_late", "error") if k in result}
+        return {k: result.get(k) for k in ("booked", "last_day", "days_run", "days_late", "history_report", "error")
+                if k in result}
     if cmd == "run-daily":
         keep = ("day", "status", "note", "strategy_equity", "carry_active", "restrictions", "peg_gaps", "warnings")
         out = {k: result.get(k) for k in keep if k in result}
@@ -567,6 +568,21 @@ def _utc_now():
     return datetime.now(timezone.utc)
 
 
+def _history_report(cfg, market):
+    """The two history lines the page shows come from one test against the past of this server's own, made once, after
+    the day is booked (so it can never delay a fill) and by the book's first run, not by the installer: it asks
+    Hyperliquid for years of prices and funding. A failure is only said, never raised: the page then says the test is
+    missing, and the next run tries again."""
+    path = cfg.state_path / "backtests" / f"{trend_gate_book.HISTORY_REPORT}.json"
+    if path.is_file() and path.stat().st_size > 0:
+        return "kept"
+    try:
+        backtest_trend_gate.run(cfg, market=market, name=trend_gate_book.HISTORY_REPORT)
+    except Exception as exc:  # noqa: BLE001 - nothing here may fail a booked day
+        return f"not made: {type(exc).__name__}"
+    return "made"
+
+
 def _trend_gate(args, cfg, store):
     """`trend-gate run` books every closed day after the last booked one (prices are public, mainnet, no key);
     `trend-gate status` only reads the records."""
@@ -577,9 +593,9 @@ def _trend_gate(args, cfg, store):
     last_day = today - timedelta(days=1)
     row = store.db.execute("SELECT last_day FROM trend_gate_state WHERE id=1").fetchone()
     first_new = date.fromisoformat(row["last_day"]) + timedelta(days=1) if row else last_day
-    if first_new > last_day:
-        return {"booked": [], **trend_gate_book.status(store)}
     market = HyperliquidMarketData("mainnet", None, trend_gate.COINS)
+    if first_new > last_day:
+        return {"booked": [], **trend_gate_book.status(store), "history_report": _history_report(cfg, market)}
     cache = backtest.PriceCache(cfg.state_path / "trend-gate-cache", market, last_day)
     days, closes, _first = backtest_trend_gate.load_closes(cache, market, last_day)
     funding = {c: cache.funding(c, first_new, last_day) for c in trend_gate.COINS}
@@ -588,7 +604,7 @@ def _trend_gate(args, cfg, store):
     read_at = _utc_now()
     mids = {c: everything[insts[(c, "perp")].name] for c in trend_gate.COINS}
     booked = trend_gate_book.run(store, days, closes, funding, mids, today, read_at=read_at)
-    return {"booked": booked, **trend_gate_book.status(store)}
+    return {"booked": booked, **trend_gate_book.status(store), "history_report": _history_report(cfg, market)}
 
 
 def _dispatch(args, cfg, store, notifier, rec=None):

@@ -156,14 +156,12 @@ def test_by_hand_runs_of_the_book_get_no_credential_either():
     assert "-p User=@NAME@" in block and "ImportCredential" not in block and "ProtectHome=true" in block
 
 
-def test_the_installer_installs_starts_stops_and_makes_the_report_once_and_the_uninstaller_removes_the_units():
+def test_the_installer_installs_starts_and_stops_the_units_and_the_uninstaller_removes_them():
     installer = (ROOT / "install.sh").read_text(encoding="utf-8")
     assert installer.count("ai-news-score ai-news-paper trend-gate") == 4  # stop timers, wait, stop services, enable
     assert 'for k in daily guard deadline report terms relay ai-news-score ai-news-paper trend-gate; do systemctl enable --now' in installer
     assert '"$CODE"/deploy/templates/*.service' in installer  # every template is rendered, so both new units are
-    assert "backtest trend-gate --out-name trend-gate-default" in installer
-    assert '[ ! -s "$STATE/backtests/trend-gate-default.json" ]' in installer  # an update keeps the report
-    assert 'if [ "$mode" != "live" ] && [ ! -s "$STATE/backtests/trend-gate-default.json" ]' in installer  # never on a live bot
+    assert "backtest" not in installer  # the history test asks Hyperliquid for years of data: the book's first run makes it
     assert "trend-gate" in uninstall.UNIT_KINDS
     # nothing else of the other tests' units or settings moved
     assert {"daily", "guard", "deadline", "report", "terms", "relay", "ict", "ai-news-score", "ai-news-paper"} <= set(
@@ -171,7 +169,28 @@ def test_the_installer_installs_starts_stops_and_makes_the_report_once_and_the_u
     assert "trend-gate" in (ROOT / "tests/test_install.sh").read_text(encoding="utf-8")
 
 
-def test_the_installers_report_name_is_the_one_the_page_reads_and_the_command_accepts():
-    from godspeed_crypto_bot import cli
+def test_the_first_run_makes_the_history_report_once_and_a_failure_never_fails_the_day(tmp_path, monkeypatch):
+    from godspeed_crypto_bot import backtest_trend_gate, cli
 
-    assert cli._report_name(book.HISTORY_REPORT) == "trend-gate-default"
+    cfg = config.Config(state_dir=str(tmp_path)).validate()
+    calls = []
+
+    def fake(cfg_, market=None, name=None, **kw):
+        calls.append((market, name))
+        folder = cfg_.state_path / "backtests"
+        folder.mkdir(exist_ok=True)
+        (folder / f"{name}.json").write_text(json.dumps({"summary_lines": LINES}), encoding="utf-8")
+
+    monkeypatch.setattr(backtest_trend_gate, "run", fake)
+    assert cli._history_report(cfg, "market") == "made" and calls == [("market", "trend-gate-default")]
+    assert cli._history_report(cfg, "market") == "kept" and len(calls) == 1  # made once, then kept
+    assert book.history(cfg.state_path)["lines"] == LINES
+
+    (cfg.state_path / "backtests" / "trend-gate-default.json").unlink()
+
+    def boom(*a, **k):
+        raise RuntimeError("Hyperliquid said no")
+
+    monkeypatch.setattr(backtest_trend_gate, "run", boom)
+    assert cli._history_report(cfg, "market") == "not made: RuntimeError"
+    assert not book.history(cfg.state_path)["available"]
