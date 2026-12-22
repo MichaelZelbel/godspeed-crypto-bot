@@ -414,6 +414,51 @@ CREATE TABLE IF NOT EXISTS news_book_equity (
     slippage REAL NOT NULL,
     PRIMARY KEY (day, book)
 );
+CREATE TABLE IF NOT EXISTS trend_gate_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    start_day TEXT NOT NULL,
+    starting_capital REAL NOT NULL,
+    last_day TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    hold TEXT NOT NULL,
+    replay TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS trend_gate_days (
+    day TEXT PRIMARY KEY,
+    catch_up INTEGER NOT NULL,
+    closes TEXT NOT NULL,
+    fills TEXT NOT NULL,
+    index_value REAL NOT NULL,
+    r28 REAL,
+    rank REAL,
+    history_values INTEGER NOT NULL,
+    gate INTEGER NOT NULL,
+    exposure REAL NOT NULL,
+    targets TEXT NOT NULL,
+    trades TEXT NOT NULL,
+    funding REAL NOT NULL,
+    fees REAL NOT NULL,
+    slippage REAL NOT NULL,
+    equity REAL NOT NULL,
+    hold_equity REAL NOT NULL,
+    hold_exposure REAL NOT NULL,
+    replay_equity REAL NOT NULL,
+    replay_exposure REAL NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS trend_gate_trades (
+    id INTEGER PRIMARY KEY,
+    day TEXT NOT NULL REFERENCES trend_gate_days(day),
+    tranche INTEGER NOT NULL,
+    coin TEXT NOT NULL,
+    quantity_from REAL NOT NULL,
+    quantity_to REAL NOT NULL,
+    price REAL NOT NULL,
+    fee REAL NOT NULL,
+    slippage REAL NOT NULL,
+    catch_up INTEGER NOT NULL
+);
 CREATE VIEW IF NOT EXISTS skipped_orders AS
     SELECT id, run_id, ts, mode, network, day, purpose, coin, market, side, size, decision_mid, notional, reason
     FROM orders WHERE status LIKE 'skipped%';

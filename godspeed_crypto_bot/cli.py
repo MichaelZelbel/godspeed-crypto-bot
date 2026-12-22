@@ -16,7 +16,7 @@ import os
 import re
 import sys
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from . import (
@@ -44,6 +44,8 @@ from . import (
     selftest,
     strategy_file,
     terms,
+    trend_gate,
+    trend_gate_book,
     uninstall,
 )
 from .data import DataNotReady
@@ -339,6 +341,9 @@ def main(argv=None):
     p = sub.add_parser("ai-news", help="the paper-only AI news experiment")
     p.add_argument("action", choices=("collect-score", "run"),
                    help="collect-score: root reads fixed feeds and asks Godspeed's AI; run: update the paper books")
+    p = sub.add_parser("trend-gate", help="the trend gate's practice book (pretend money only): run (once a day) "
+                                          "or status")
+    p.add_argument("action", choices=("run", "status"))
     p = sub.add_parser("ict", help="the ICT test, a second book that trades the ICT setup on paper: run (once a minute, "
                                    "by its timer), enable and disable (root), close (its open trades), open (how many are still open)")
     p.add_argument("action", choices=("run", "enable", "disable", "close", "open"))
@@ -555,11 +560,37 @@ def main(argv=None):
             store.close()
 
 
+def _trend_gate(args, cfg, store):
+    """`trend-gate run` books every closed day after the last booked one (prices are public, mainnet, no key);
+    `trend-gate status` only reads the records."""
+    if args.action == "status":
+        return trend_gate_book.status(store)
+    today = datetime.now(timezone.utc).date()
+    last_day = today - timedelta(days=1)
+    market = HyperliquidMarketData("mainnet", None, trend_gate.COINS)
+    cache = backtest.PriceCache(cfg.state_path / "trend-gate-cache", market, last_day)
+    days, closes, _first = backtest_trend_gate.load_closes(cache, market, last_day)
+    row = store.db.execute("SELECT last_day FROM trend_gate_state WHERE id=1").fetchone()
+    first_new = date.fromisoformat(row["last_day"]) + timedelta(days=1) if row else last_day
+    if first_new > last_day:
+        return {"booked": [], **trend_gate_book.status(store)}
+    funding = {c: cache.funding(c, first_new, last_day) for c in trend_gate.COINS}
+    insts = market.instruments()
+    everything = market.mids()
+    mids = {c: everything[insts[(c, "perp")].name] for c in trend_gate.COINS}
+    booked = trend_gate_book.run(store, days, closes, funding, mids, today)
+    return {"booked": booked, **trend_gate_book.status(store)}
+
+
 def _dispatch(args, cfg, store, notifier, rec=None):
     rec = rec if rec is not None else {}
     cmd = args.command
     if cmd == "status":
         _print(bot.status(cfg, store))
+        return 0
+    if cmd == "trend-gate":
+        rec["outcome"] = _trend_gate(args, cfg, store)
+        _print(rec["outcome"])
         return 0
     if cmd == "ai-news" and args.action == "collect-score":
         if hasattr(os, "geteuid") and os.geteuid() != 0:
