@@ -849,7 +849,8 @@ def trend_gate_load(cfg):
         db.close()
 
 
-VERDICT_WORDS = {"collecting": "Still collecting days", "stay": "It stays", "stop": "It stops"}
+VERDICT_WORDS = {"collecting": "Still collecting days", "stay": "Verdict after {days} days: stay",
+                 "stop": "Verdict after {days} days: stop"}
 
 
 def trend_gate_section(doc):
@@ -857,9 +858,9 @@ def trend_gate_section(doc):
     if doc is None:
         return ""
     out = ['<h2 style="margin-top:44px">Trend gate test</h2>',
-           '<p class="small"><span class="badge">Practice with pretend money</span> A separate book that holds Bitcoin '
-           'and Ether together only when their last 28 days rank in the top third of everything seen so far, keeps '
-           'each purchase five days and otherwise stays in cash. It never borrows, never bets on falling and never '
+           '<p class="small"><span class="badge">Practice with pretend money</span> The rule comes from a published study of crypto '
+           'prices. A separate book follows it: it holds Bitcoin and Ether together only when their last 28 days '
+           'rank in the top third of everything seen so far, keeps each purchase five days and otherwise stays in cash. It never borrows, never bets on falling and never '
            'touches the account above.</p>']
     if not doc.get("started"):
         out.append(f'<p class="muted">{_esc(doc.get("note") or "The book has not run yet.")}</p>')
@@ -867,6 +868,11 @@ def trend_gate_section(doc):
         return "".join(out)
     book, hold, mix = doc["book"], doc["hold"], doc.get("mix")
     cls = "up" if book["result"] >= 0 else "down"
+    mix_label = trend_gate_book.mix_span(doc)[0] or "same days"
+    decided = doc["verdict"] != "collecting"
+    verdict_cell = (f'<div><b>Verdict after {doc["verdict_days"]} days</b>{_esc(doc["verdict"])}</div>' if decided else
+                    f'<div><b>Days toward the {doc["days_needed_for_verdict"]}-day verdict</b>'
+                    f'{doc["days_toward_verdict"]}</div>')
     out.append(
         '<div class="card"><div class="grid">'
         f'<div><b>Days run</b>{doc["days_run"]}</div>'
@@ -874,13 +880,15 @@ def trend_gate_section(doc):
         f'<div><b>Worst fall from a high point</b>{_esc(pct(book["worst_fall"]))}</div>'
         f'<div><b>Share of days invested</b>{book["invested"] * 100:.0f}%</div>'
         f'<div><b>Holding Bitcoin and Ether, same days</b>{_esc(pct(hold["result"]))} (worst fall {_esc(pct(hold["worst_fall"]))})</div>'
-        f'<div><b>The unchanged daily mix, same days</b>{_esc(pct(mix["result"]) if mix else "too few days recorded")}</div>'
-        f'<div><b>Days toward the {doc["days_needed_for_verdict"]}-day verdict</b>{doc["days_toward_verdict"]}</div>'
-        f'<div><b>Days that ran late or were caught up</b>{doc["days_late"]} late, {doc["days_catch_up"]} caught up</div>'
+        f'<div><b>The unchanged daily mix, {_esc(mix_label)}</b>{_esc(pct(mix["result"]) if mix else "too few days recorded")}</div>'
+        + verdict_cell
+        + f'<div><b>Days that ran late or were caught up</b>{doc["days_late"]} late, {doc["days_catch_up"]} caught up</div>'
         '</div></div>')
-    out.append(f'<p><b>{_esc(VERDICT_WORDS[doc["verdict"]])}.</b> {_esc(doc["verdict_reason"])}</p>')
+    out.append(f'<p><b>{_esc(VERDICT_WORDS[doc["verdict"]].format(days=doc.get("verdict_days", 90)))}.</b> {_esc(doc["verdict_reason"])}</p>')
     hist = doc["history"]
     out.append('<h3>The test against the past</h3>')
+    out.append('<p class="small muted">"Return for the risk taken" is the yearly return divided by how much the '
+               'daily results swing: higher is better. "The study" is the published study the rule comes from.</p>')
     if hist["available"]:
         out.append("".join(f'<p class="small">{_esc(x)}</p>' for x in hist["lines"]))
     else:

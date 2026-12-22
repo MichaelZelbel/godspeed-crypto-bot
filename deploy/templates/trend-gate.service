@@ -25,5 +25,6 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 MemoryMax=768M
 CPUQuota=50%
 UMask=0077
-# Hyperliquid's funding history can be retried for up to ten minutes.
-TimeoutStartSec=900
+# Waiting for a day's last funding records can take up to ten minutes for each of the two coins, one after the other,
+# and the first run also builds the test against the past (the same limit as the daily run).
+TimeoutStartSec=1800

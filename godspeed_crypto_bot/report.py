@@ -195,11 +195,13 @@ def _ai_news_lines(doc):
 
 
 def _trend_gate_lines(doc):
-    lines = ["## Trend gate test", "", "Practice with pretend money.", ""]
+    lines = ["## Trend gate test", "", "Practice with pretend money. The rule comes from a published study of crypto "
+             "prices.", ""]
     if not doc.get("started"):
         return lines + [doc.get("note") or "The book has not run yet.", "", doc["verdict_rule"], ""]
     book, hold, mix = doc["book"], doc["hold"], doc.get("mix")
-    mix_text = (f"the unchanged daily mix {_pct(mix['result'])}" if mix else
+    label = trend_gate_book.mix_span(doc)[0]
+    mix_text = (f"the unchanged daily mix {_pct(mix['result'])}" + ("" if label == "same days" else f" ({label})") if mix else
                 "the unchanged daily mix has too few recorded days to compare")
     lines += [
         f"- Days run: {doc['days_run']}, from {doc['start_day']} to {doc['last_day']}, "
@@ -208,14 +210,17 @@ def _trend_gate_lines(doc):
         f"in the market on average {book['invested'] * 100:.0f}% of the time.",
         f"- Over the same days: holding Bitcoin and Ether {_pct(hold['result'])} (worst fall "
         f"{_pct(hold['worst_fall'])}); {mix_text}.",
-        f"- Days toward the {doc['days_needed_for_verdict']}-day verdict: {doc['days_toward_verdict']}.",
+        (f"- Verdict after {doc['verdict_days']} days: {doc['verdict']}." if doc["verdict"] != "collecting" else
+         f"- Days toward the {doc['days_needed_for_verdict']}-day verdict: {doc['days_toward_verdict']}."),
         f"- Days that ran late: {doc['days_late']}; days caught up afterwards: {doc['days_catch_up']}"
         + (f"; days with some funding missing: {doc['days_funding_short']}" if doc["days_funding_short"] else "") + ".",
-        f"- Verdict: {doc['verdict']}. {doc['verdict_reason']}",
+        f"- {doc['verdict_reason']}",
         "", "The test against the past:",
     ]
     hist = doc["history"]
     lines += [f"- {x}" for x in hist["lines"]] if hist["available"] else [f"- {hist['note']}"]
+    lines += ["", '"Return for the risk taken" is the yearly return divided by how much the daily results swing; higher '
+              "is better."]
     return lines + ["", f"The rule: {doc['verdict_rule']}", ""]
 
 

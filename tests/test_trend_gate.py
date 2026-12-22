@@ -260,7 +260,7 @@ def test_recorded_responses_give_a_known_report_split_at_2023_09_01(tmp_path, do
     assert text.splitlines()[0] == btg.FIRST_LINE == rep["first_line"] == "A test against the past, not a forecast."
     assert len(rep["summary_lines"]) == 2 and all(f"- {line}" in text for line in rep["summary_lines"])
     paper, unseen = rep["periods"]["paper"], rep["periods"]["unseen"]
-    assert paper["label"] == "the paper's own years" and unseen["label"] == "years the paper never saw"
+    assert paper["label"] == "the study's own years" and unseen["label"] == "years the study never saw"
     assert (paper["start"], paper["end"]) == (rep["first_possible_day"], "2023-08-28")
     assert (unseen["start"], unseen["end"]) == ("2023-09-01", "2025-04-30")
     assert rep["first_possible_day"] == "2021-09-15" and rep["first_traded_day"] == "2023-02-26"
@@ -292,8 +292,8 @@ def test_recorded_responses_give_a_known_report_split_at_2023_09_01(tmp_path, do
     # the known report: these figures are what the recorded responses give, and they must not drift
     assert (round(unseen["bot"]["rule"]["result"], 4), round(unseen["bot"]["hold"]["result"], 4)) == KNOWN["unseen"]
     assert (round(paper["bot"]["rule"]["sharpe"], 3), round(paper["bot"]["hold"]["worst_fall"], 4)) == KNOWN["paper"]
-    for line in ("## Summary", "The paper's own years, 2021-09-15 to 2023-08-28", "Years the paper never saw, 2023-09-01 to "
-                 "2025-04-30", "With the paper's 15 bps cost", "Share of days invested", "no search over settings"):
+    for line in ("## Summary", "The study's own years, 2021-09-15 to 2023-08-28", "Years the study never saw, 2023-09-01 to "
+                 "2025-04-30", "With the study's 15 bps cost", "Share of days invested", "no search over settings"):
         assert line in text
 
 

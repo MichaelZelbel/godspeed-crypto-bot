@@ -573,11 +573,11 @@ def _history_report(cfg, market):
     the day is booked (so it can never delay a fill) and by the book's first run, not by the installer: it asks
     Hyperliquid for years of prices and funding. A failure is only said, never raised: the page then says the test is
     missing, and the next run tries again."""
-    path = cfg.state_path / "backtests" / f"{trend_gate_book.HISTORY_REPORT}.json"
-    if path.is_file() and path.stat().st_size > 0:
+    if trend_gate_book.history(cfg.state_path)["available"]:  # a missing, unreadable or line-less report is made again
         return "kept"
     try:
-        backtest_trend_gate.run(cfg, market=market, name=trend_gate_book.HISTORY_REPORT)
+        gentle = backtest_trend_gate.GentleMarket(market, cfg.state_path / "backtests" / "cache")
+        backtest_trend_gate.run(cfg, market=gentle, name=trend_gate_book.HISTORY_REPORT)
     except Exception as exc:  # noqa: BLE001 - nothing here may fail a booked day
         return f"not made: {type(exc).__name__}"
     return "made"

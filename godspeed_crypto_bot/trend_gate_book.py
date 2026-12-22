@@ -232,25 +232,34 @@ def status_db(db, mode, network):
     rows = db.execute("SELECT * FROM trend_gate_days ORDER BY day").fetchall()
     last = rows[-1]
     first_day, last_day = date.fromisoformat(st["start_day"]), date.fromisoformat(last["day"])
-    prev_book = prev_replay = money
-    verdict_gap = 0.0
-    for r in rows:  # a single day's return of the book against the replay's on that same day
-        verdict_gap = max(verdict_gap, abs((r["equity"] / prev_book - r["replay_equity"] / prev_replay) * 100))
-        prev_book, prev_replay = r["equity"], r["replay_equity"]
+    def measure(subset):
+        """(the largest single-day gap in percentage points, {book, hold, replay: worst fall}) over ``subset``."""
+        gap, prev_book, prev_replay = 0.0, money, money
+        worst = {"book": 0.0, "hold": 0.0, "replay": 0.0}
+        peak = {"book": money, "hold": money, "replay": money}
+        for r in subset:  # a single day's return of the book against the replay's on that same day
+            gap = max(gap, abs((r["equity"] / prev_book - r["replay_equity"] / prev_replay) * 100))
+            prev_book, prev_replay = r["equity"], r["replay_equity"]
+            for key, col in (("book", "equity"), ("hold", "hold_equity"), ("replay", "replay_equity")):
+                peak[key] = max(peak[key], r[col])
+                worst[key] = min(worst[key], r[col] / peak[key] - 1)
+        return gap, worst
 
     def line(equity, exposure):
         return {"equity": equity, "result": equity / money - 1, "exposure": exposure}
 
-    worst = {"book": 0.0, "hold": 0.0, "replay": 0.0}
-    peak = {"book": money, "hold": money, "replay": money}
-    for r in rows:
-        for key, col in (("book", "equity"), ("hold", "hold_equity"), ("replay", "replay_equity")):
-            peak[key] = max(peak[key], r[col])
-            worst[key] = min(worst[key], r[col] / peak[key] - 1)
+    _all_gap, worst = measure(rows)
+    # The verdict is judged on the first VERDICT_DAYS calendar days only and never changes afterwards: the book goes
+    # on running and showing its numbers, but a later day cannot move what was decided.
+    judged = [r for r in rows if (date.fromisoformat(r["day"]) - first_day).days < VERDICT_DAYS]
+    verdict_gap, judged_worst = measure(judged)
     toward = (last_day - first_day).days + 1
-    state, reason = _verdict(toward, worst["book"], worst["hold"], verdict_gap)
+    state, reason = _verdict(toward, judged_worst["book"], judged_worst["hold"], verdict_gap)
     return {
-        "verdict": state, "verdict_reason": reason, "verdict_rule": VERDICT_RULE,
+        "verdict": state, "verdict_reason": reason, "verdict_rule": VERDICT_RULE, "verdict_days": VERDICT_DAYS,
+        "verdict_inputs": {"days": len(judged), "book_worst_fall": judged_worst["book"],
+                           "hold_worst_fall": judged_worst["hold"], "verdict_gap_pp": verdict_gap,
+                           "verdict_gap_limit_pp": GAP_LIMIT_PP},
         "mix": _mix_return(db, mode, network, first_day, last_day),
         "started": True, "start_day": st["start_day"], "starting_money": money, "last_day": last["day"],
         "days_run": len(rows), "days_toward_verdict": toward,
@@ -266,7 +275,7 @@ def status_db(db, mode, network):
         "days_late": sum(r["late"] for r in rows), "days_catch_up": sum(r["catch_up"] for r in rows),
         "days_funding_short": sum(r["funding_short"] for r in rows),
         "verdict_gap_pp": verdict_gap, "verdict_gap_limit_pp": GAP_LIMIT_PP,
-        "verdict_gap_is": "the largest absolute difference, over all days, between the book's return on one day and "
+        "verdict_gap_is": "the largest absolute difference, over the first 90 days only, between the book's return on one day and "
                           "the replay's return on that same day, in percentage points",
         "cumulative_gap_pp": _gap_pp(last["equity"], last["replay_equity"], money),
         "cumulative_gap_is": "information only: the book's result minus the replay's, since the start",
@@ -274,6 +283,16 @@ def status_db(db, mode, network):
                      "and lies within 2% of the close; otherwise it is at the close and the day is late; a caught-up "
                      "day is at its stored close and is catch_up",
     }
+
+
+def mix_span(doc):
+    """(label, same) for the mix's figure: 'same days' only when its records cover exactly the book's days."""
+    mix = doc.get("mix")
+    if not mix:
+        return None, False
+    if mix["first_day"] == doc["start_day"] and mix["last_day"] == doc["last_day"]:
+        return "same days", True
+    return f"{mix['first_day']} to {mix['last_day']}", False
 
 
 def history(state_path):
@@ -300,4 +319,4 @@ def snapshot(store, state_path):
     return snapshot_db(store.db, store.mode, store.network, state_path)
 
 
-__all__ = ["BookError", "MONEY", "history", "run", "snapshot", "snapshot_db", "status", "status_db"]
+__all__ = ["BookError", "MONEY", "history", "mix_span", "run", "snapshot", "snapshot_db", "status", "status_db"]
