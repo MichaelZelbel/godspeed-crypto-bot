@@ -632,7 +632,12 @@ def _dispatch(args, cfg, store, notifier, rec=None):
             raise PermissionError("ai-news collect-score runs only in its root service")
         collected = news.collect(store)
         helper = Path(cfg.godspeed_dir) / ".godspeed" / "model.mjs"
-        scored = news_score.score_unscored(store, helper, Path(cfg.godspeed_dir))
+        try:
+            scored = news_score.score_unscored(store, helper, Path(cfg.godspeed_dir))
+        except news_score.HelperRefused as exc:
+            rec["outcome"] = {"collected": collected, "error": str(exc)}
+            print(f"{names.NAME}: {exc} Nothing was scored.", file=sys.stderr)
+            return 1
         rec["outcome"] = {"collected": collected, "scored": scored}
         _print(rec["outcome"])
         return 0
