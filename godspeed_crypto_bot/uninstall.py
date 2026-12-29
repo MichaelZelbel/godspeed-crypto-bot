@@ -95,26 +95,25 @@ def remove_recipe(cfg, gs=None, run=godspeed.sh, root="/"):
     The person's crypto-bot folder with their strategy files stays."""
     if not cfg.godspeed_dir:
         return
-    for room in ("skills", ".claude/skills"):
-        recipe = Path(cfg.godspeed_dir) / room / "crypto-bot"
-        if (recipe / f".installed-by-{NAME}").is_file():
-            shutil.rmtree(recipe, ignore_errors=True)
+    # Root removes this, in folders that belong to Godspeed's assistant (an unprivileged account on a native install),
+    # so each is walked without following links and only through folders of its base's owner, never a plain rmtree.
+    places = [(Path(cfg.godspeed_dir), [])]
     found = docker_assistant_root(cfg, gs, run, root) if gs is not None and gs.docker else None
-    if not found:
-        return
-    base, parts = found
-    for room in (["skills"], [".claude", "skills"]):
-        try:  # walked as the installer walked it: never through a link, only folders of the folder's owner
-            d = chat_door.open_chain(base, [*parts, *room])
-        except (OSError, chat_door.Refused):
-            continue
-        try:
-            if d.exists(chat_door.RECIPE):
-                d.remove_marked(chat_door.RECIPE, chat_door.RECIPE_MARKER)
-        except (OSError, chat_door.Refused):
-            pass
-        finally:
-            d.close()
+    if found:
+        places.append(found)
+    for base, parts in places:
+        for room in (["skills"], [".claude", "skills"]):
+            try:  # walked as the installer walked it: never through a link, only folders of the folder's owner
+                d = chat_door.open_chain(base, [*parts, *room])
+            except (OSError, chat_door.Refused):
+                continue
+            try:
+                if d.exists(chat_door.RECIPE):
+                    d.remove_marked(chat_door.RECIPE, chat_door.RECIPE_MARKER)
+            except (OSError, chat_door.Refused):
+                pass
+            finally:
+                d.close()
 
 
 def unit_files(root="/"):
