@@ -537,6 +537,173 @@ def test_docker_page_gets_its_own_caddy_container_on_godspeeds_network(tmp_path,
     assert "forward_auth godspeed:47831" in (tmp_path / "front" / "Caddyfile").read_text()
 
 
+# ---- the page's port: 48445 when it is free, the next free one when something else holds it
+
+
+def _docker_world(tmp_path, monkeypatch, listening=(), own=None, refuse=(), files=None):
+    """A fake one-line Docker server. `listening`: ports something else holds (ss shows them). `own`: this
+    add-on's container as docker inspect shows it ({'port', 'running'}). `refuse`: ports docker refuses to
+    publish although ss does not show them. `files`: other add-ons' Caddyfiles, {absolute path: text}."""
+    (tmp_path / ".godspeed").mkdir()
+    (tmp_path / ".godspeed" / "model-host.json").write_text(json.dumps(
+        {"format": 1, "kind": "godspeed-docker", "service": "godspeed", "workspace": "/w"}))
+    (tmp_path / "compose.yaml").write_text("services: {}\n")
+    (tmp_path / ".env").write_text("GODSPEED_HOST=srv1.example.com\n")
+    page_dir = tmp_path / "page"
+    page_dir.mkdir()
+    monkeypatch.setattr(godspeed, "PAGE_DIR", str(page_dir))
+    front_dir = tmp_path / "front"
+    if own:
+        front_dir.mkdir()
+        (front_dir / "Caddyfile").write_text(godspeed.docker_site("srv1.example.com", own["port"]))
+    for path, text in (files or {}).items():
+        target = tmp_path / path.lstrip("/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    g = godspeed.find(str(tmp_path))
+    calls = []
+    front = json.dumps([{"State": {"Running": True}, "Config": {"Image": "caddy:2.10.2-alpine"},
+                         "Mounts": [{"Destination": "/data", "Type": "volume", "Name": "caddy_data"}],
+                         "NetworkSettings": {"Networks": {"godspeed_default": {}}}}])
+    mine = None
+    if own:
+        mine = json.dumps([{"State": {"Running": own.get("running", True)}, "Config": {
+            "Image": "caddy:2.10.2-alpine", "Labels": {"org.godspeed.addon": NAME}},
+            "HostConfig": {"PortBindings": {f"{own['port']}/tcp": [{"HostPort": str(own["port"])}]}}}])
+    held = set(listening) | ({own["port"]} if own and own.get("running", True) else set())
+
+    def run(argv, timeout=120, stdin=None):
+        calls.append(argv)
+        if argv[:2] == ["docker", "compose"] and "ps" in argv:
+            return 0, "abcdef123456\n", ""
+        if argv[:3] == ["docker", "inspect", "abcdef123456"]:
+            return 0, front, ""
+        if argv[:2] == ["docker", "inspect"]:
+            return (0, mine, "") if mine else (1, "", "no such container")
+        if argv[:2] == ["ss", "-ltnH"]:
+            return 0, "".join(f"LISTEN 0 4096 0.0.0.0:{p} 0.0.0.0:*\n" for p in sorted(held)), ""
+        if argv[:3] == ["docker", "run", "-d"]:
+            port = int(argv[argv.index("-p") + 1].split(":")[0])
+            if port in refuse or (port in held and not (own and port == own["port"] and ["docker", "rm", "-f", godspeed.DOCKER_FRONT] in calls)):
+                return 125, "", f"Bind for 0.0.0.0:{port} failed: port is already allocated"
+            return 0, "newid\n", ""
+        if argv[:2] == ["ufw", "status"]:
+            return 0, "Status: active\n", ""
+        return 0, "", ""
+
+    return g, run, calls, front_dir
+
+
+def _ran_on(calls):
+    runs = [c for c in calls if c[:3] == ["docker", "run", "-d"]]
+    return [int(c[c.index("-p") + 1].split(":")[0]) for c in runs]
+
+
+def test_the_page_takes_48445_when_it_is_free(tmp_path, monkeypatch):
+    g, run, calls, front = _docker_world(tmp_path, monkeypatch)
+    address, why = godspeed.publish_docker(g, run, config_dir=str(front))
+    assert address == "https://srv1.example.com:48445/" and why == "" and _ran_on(calls) == [48445]
+    assert ["ufw", "allow", "48445/tcp"] in calls
+
+
+def test_the_page_takes_the_next_free_port_when_a_foreign_program_holds_48445(tmp_path, monkeypatch):
+    g, run, calls, front = _docker_world(tmp_path, monkeypatch, listening=[48445])
+    address, why = godspeed.publish_docker(g, run, config_dir=str(front))
+    assert address == "https://srv1.example.com:48446/" and why == "" and _ran_on(calls) == [48446]
+    flat = " ".join(next(c for c in calls if c[:3] == ["docker", "run", "-d"]))
+    assert "-p 48446:48446" in flat
+    assert "srv1.example.com:48446 {" in (front / "Caddyfile").read_text() and "48445" not in (front / "Caddyfile").read_text()
+    assert ["ufw", "allow", "48446/tcp"] in calls and ["ufw", "allow", "48445/tcp"] not in calls
+
+
+def test_several_taken_ports_in_a_row_are_skipped(tmp_path, monkeypatch):
+    g, run, calls, front = _docker_world(tmp_path, monkeypatch, listening=[48445, 48446, 48447])
+    address, _why = godspeed.publish_docker(g, run, config_dir=str(front))
+    assert address == "https://srv1.example.com:48448/"
+
+
+def test_a_port_another_add_on_named_but_does_not_hold_right_now_is_not_taken(tmp_path, monkeypatch):
+    # the Forge's container may be stopped for a moment: its Caddyfile still names its port
+    forge = "srv1.example.com:48445 {\n\tfile_server\n}\n"
+    g, run, calls, front = _docker_world(tmp_path, monkeypatch, files={"/opt/godspeed-forge/https/Caddyfile": forge})
+    address, _why = godspeed.publish_docker(g, run, config_dir=str(front), root=str(tmp_path))
+    assert address == "https://srv1.example.com:48446/" and _ran_on(calls) == [48446]
+
+
+def test_when_docker_refuses_a_port_ss_did_not_show_the_next_one_is_tried(tmp_path, monkeypatch):
+    g, run, calls, front = _docker_world(tmp_path, monkeypatch, refuse=[48445])
+    address, _why = godspeed.publish_docker(g, run, config_dir=str(front))
+    assert address == "https://srv1.example.com:48446/" and _ran_on(calls) == [48445, 48446]
+    assert [c for c in calls if c[:3] == ["docker", "rm", "-f"]]  # the half-made container was taken away
+
+
+def test_its_own_container_on_48445_stays_on_48445(tmp_path, monkeypatch):
+    g, run, calls, front = _docker_world(tmp_path, monkeypatch, own={"port": 48445, "running": True})
+    address, why = godspeed.publish_docker(g, run, config_dir=str(front))
+    assert address == "https://srv1.example.com:48445/" and why == "" and _ran_on(calls) == []  # nothing to do
+
+
+def test_an_update_recreates_its_own_container_on_the_same_port(tmp_path, monkeypatch):
+    g, run, calls, front = _docker_world(tmp_path, monkeypatch, own={"port": 48445, "running": True})
+    (front / "Caddyfile").write_text("an older page\n")  # the next version writes a different file
+    address, _why = godspeed.publish_docker(g, run, config_dir=str(front))
+    assert address == "https://srv1.example.com:48445/" and _ran_on(calls) == [48445]
+
+
+def test_its_own_container_on_a_moved_port_stays_there_also_after_an_update(tmp_path, monkeypatch):
+    g, run, calls, front = _docker_world(tmp_path, monkeypatch, listening=[48445], own={"port": 48447, "running": True})
+    address, _why = godspeed.publish_docker(g, run, config_dir=str(front))
+    assert address == "https://srv1.example.com:48447/" and _ran_on(calls) == []
+    (front / "Caddyfile").write_text("an older page\n")
+    calls.clear()
+    address, _why = godspeed.publish_docker(g, run, config_dir=str(front))
+    assert address == "https://srv1.example.com:48447/" and _ran_on(calls) == [48447]
+
+
+def test_a_stopped_own_container_whose_port_was_taken_meanwhile_moves_on(tmp_path, monkeypatch):
+    # the fault met on the Docker server: the container stood in state "Created" because the Forge held 48445
+    g, run, calls, front = _docker_world(tmp_path, monkeypatch, listening=[48445], own={"port": 48445, "running": False})
+    address, _why = godspeed.publish_docker(g, run, config_dir=str(front))
+    assert address == "https://srv1.example.com:48446/" and _ran_on(calls) == [48446]
+
+
+def test_a_stopped_own_container_whose_port_is_still_free_keeps_it(tmp_path, monkeypatch):
+    g, run, calls, front = _docker_world(tmp_path, monkeypatch, listening=[48445], own={"port": 48446, "running": False})
+    address, _why = godspeed.publish_docker(g, run, config_dir=str(front))
+    assert address == "https://srv1.example.com:48446/" and _ran_on(calls) == [48446]
+
+
+def test_the_forge_installed_after_crypto_bot_finds_48445_held(tmp_path, monkeypatch):
+    # Crypto Bot is first and runs on 48445; the Forge looks at what listens (the same ss line) and goes on to 48446.
+    # What this side must do in that order is to keep 48445 on every later run, whatever the Forge took next.
+    g, run, calls, front = _docker_world(tmp_path, monkeypatch)
+    assert godspeed.publish_docker(g, run, config_dir=str(front))[0] == "https://srv1.example.com:48445/"
+    later = tmp_path / "later"
+    later.mkdir()
+    g, run, calls, front = _docker_world(later, monkeypatch, listening=[48446], own={"port": 48445, "running": True})
+    address, _why = godspeed.publish_docker(g, run, config_dir=str(front))
+    assert address == "https://srv1.example.com:48445/" and _ran_on(calls) == []
+
+
+def test_with_no_free_port_the_sentence_says_so(tmp_path, monkeypatch):
+    g, run, calls, front = _docker_world(tmp_path, monkeypatch, listening=range(48445, 48445 + godspeed.PORT_TRIES))
+    address, why = godspeed.publish_docker(g, run, config_dir=str(front))
+    assert address is None and "no free port" in why and "48445" in why and _ran_on(calls) == []
+
+
+def test_a_container_that_fails_for_another_reason_is_not_retried_on_every_port(tmp_path, monkeypatch):
+    g, run, calls, front = _docker_world(tmp_path, monkeypatch)
+
+    def failing(argv, timeout=120, stdin=None):
+        if argv[:3] == ["docker", "run", "-d"]:
+            calls.append(argv)
+            return 125, "", "pull access denied for caddy"
+        return run(argv, timeout, stdin)
+
+    address, why = godspeed.publish_docker(g, failing, config_dir=str(front))
+    assert address is None and "did not start" in why and _ran_on(calls) == [48445]
+
+
 def test_the_relay_records_the_address_for_status(cfg, tmp_path, monkeypatch):
     page_dir = tmp_path / "page"
     page_dir.mkdir()

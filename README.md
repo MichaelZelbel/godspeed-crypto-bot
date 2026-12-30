@@ -324,8 +324,10 @@ spot and perpetual balances) and never changes the mode; `preflight` refuses any
 
 **The page** is one HTML file in plain words, written to `/var/lib/godspeed-crypto-bot-page/` and served behind your
 Godspeed sign-in: on a native Godspeed server by one file in Caddy's add-on folder, on the one-line Docker server by a
-small Caddy container of its own, on port 48445 of your Godspeed's address. If your hosting company has a firewall in
-front of the server, open port 48445 there, as you did for 80 and 443. It is never a public link: without your
+small Caddy container of its own, on port 48445 of your Godspeed's address, or on the next free port when something
+else on the server already uses 48445 (the Forge does, for one); the install says which port it took, and the page
+keeps that port. If your hosting company has a firewall in front of the server, open that port there (48445 unless
+the install named another), as you did for 80 and 443. It is never a public link: without your
 Godspeed sign-in it sends you to Godspeed's own sign-in, and after signing in you open the page's address again. Its
 times are UTC, with the server's own time zone beside them when that is not UTC (`timedatectl set-timezone` changes it).
 

@@ -43,8 +43,9 @@ curl -fsSL https://raw.githubusercontent.com/MichaelZelbel/godspeed-crypto-bot/v
 It starts in **paper** mode: simulated fills on the live order book, nothing signed, 2,000 USDC of pretend
 money, strategy `mix`. It finishes with a self-check and one paper run, and prints the page's address. Give
 them that address: the page shows the account, every trade, funding and fees and the safety checks, behind
-their Godspeed sign-in. On the one-line Docker server it is on port 48445: if their hosting company has a firewall
-in front of the server, they open that port there, as for 80 and 443. If the page shows Godspeed's sign-in, they
+their Godspeed sign-in. On the one-line Docker server it is on port 48445, or on the next free port if something else already uses
+48445 (the address the installer prints shows which one): if their hosting company has a firewall in front of the
+server, they open that port there, as for 80 and 443. If the page shows Godspeed's sign-in, they
 sign in and open the page's address again. Alerts come to them through their Godspeed's own Telegram bot, only when
 they must act or something broke. If the install says their Godspeed has no Telegram connected, help them connect
 it in Godspeed (messages wait until then). Then run `godspeed-crypto-bot test-alert` and ask them whether the test
