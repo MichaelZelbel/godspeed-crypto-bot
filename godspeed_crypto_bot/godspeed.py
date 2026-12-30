@@ -44,7 +44,11 @@ ADDON_DIR = "/etc/caddy/godspeed-addons"
 OWN_UNIT = "godspeed-https.service"
 SERVER_NOTEBOOK_SITE = "/etc/caddy/godspeed-notebook.caddy"
 DOCKER_FRONT = f"{NAME}-https"
-DOCKER_PORT = 48445
+DOCKER_PORT = 48445  # the page's first choice; when something else holds it, the next free port is taken (docker_port)
+PORT_TRIES = 40  # how many ports from DOCKER_PORT on are looked at
+# Caddyfiles of other add-ons' web containers on the one-line Docker server: a port named there is theirs even
+# while their container is stopped for a moment (the Forge starts at the same port, 48445).
+OTHER_PAGE_CADDYFILES = ("/opt/godspeed-forge/https/Caddyfile", "/opt/godspeed-clerk/https/Caddyfile")
 ADDRESS_FILE = "page-address"
 PAGE_TRIED = "page-tried.json"  # an attempt Caddy did not take: the same one is never made again (no restart loop)
 DEADLINE_SYNCED = "deadline-synced.json"
@@ -594,16 +598,53 @@ def docker_front(gs, run=sh):
         return None
 
 
-def publish_docker(gs, run=sh, config_dir=None):
+def _site_port(text):
+    """The port of the site line ("host:port {") in a Caddyfile this add-on wrote, or None."""
+    m = re.search(r"^[A-Za-z0-9.-]+:(\d{2,5}) \{", text or "", re.M)
+    return int(m.group(1)) if m else None
+
+
+def _container_port(old):
+    """The port a container of this add-on publishes, from what docker inspect says, or None."""
+    try:
+        ports = [int(k.split("/")[0]) for k in (old.get("HostConfig", {}).get("PortBindings") or {})]
+    except (ValueError, AttributeError):
+        return None
+    return ports[0] if len(ports) == 1 else None
+
+
+def _taken_ports(run, root="/"):
+    """Ports something holds right now (ss), and ports other add-ons' web containers name in their Caddyfiles."""
+    code, out, _ = run(["ss", "-ltnH"])
+    listening = out if code == 0 else ""
+    texts = [_read(Path(root) / f.lstrip("/")) or "" for f in OTHER_PAGE_CADDYFILES]
+
+    def taken(port):
+        return bool(re.search(rf":{port}\s", listening) or any(re.search(rf":{port}\b", t) for t in texts))
+    return taken
+
+
+def docker_port(own, taken, skip=()):
+    """The port for the page: the one it has (own, when this add-on's container or file already names one that
+    nothing else holds), else the first free one from DOCKER_PORT on. None when none of PORT_TRIES is free."""
+    if own and own not in skip and not taken(own):
+        return own
+    for port in range(DOCKER_PORT, DOCKER_PORT + PORT_TRIES):
+        if port not in skip and not taken(port):
+            return port
+    return None
+
+
+def publish_docker(gs, run=sh, config_dir=None, root="/"):
     """Godspeed's Caddy runs in a container that reads no add-on folder, so the page gets a container of its
     own: the same Caddy image and certificate storage, on Godspeed's network (it asks Godspeed's own sign-in
-    check there), serving the page folder read-only on one port of its own. Returns (address or None, why)."""
+    check there), serving the page folder read-only on one port of its own: 48445, or the next free one when
+    something else (the Forge, for one) holds it. The port is kept on every later run. Returns (address or
+    None, why)."""
     front = docker_front(gs, run)
     if front is None:
         return None, "Godspeed's web front (its https container) was not found, so the page has no address yet"
     config_dir = Path(config_dir or f"{PAGE_DIR}-front")
-    want = docker_site(front["host"], DOCKER_PORT)
-    address = f"https://{front['host']}:{DOCKER_PORT}/"
     code, out, _ = run(["docker", "inspect", DOCKER_FRONT])
     old = None
     try:
@@ -612,32 +653,49 @@ def publish_docker(gs, run=sh, config_dir=None):
         pass
     if old and old.get("Config", {}).get("Labels", {}).get("org.godspeed.addon") != NAME:
         return None, f"a container named {DOCKER_FRONT} belongs to something else; it was kept"
-    if (old and old["State"]["Running"] and old["Config"]["Image"] == front["image"]
-            and _read(config_dir / "Caddyfile") == want):
-        return address, ""
-    config_dir.mkdir(parents=True, exist_ok=True)
-    _write_keep(config_dir / "Caddyfile", want)
-    if old:
-        run(["docker", "rm", "-f", DOCKER_FRONT])
-    stype, source = front["storage"]
-    code, _out, _err = run([
-        "docker", "run", "-d", "--name", DOCKER_FRONT, "--restart", "unless-stopped",
-        "--network", front["network"], "--label", f"org.godspeed.addon={NAME}", "-p", f"{DOCKER_PORT}:{DOCKER_PORT}",
-        "--mount", f"type=bind,src={config_dir},dst=/etc/caddy,readonly",
-        "--mount", f"type=bind,src={PAGE_DIR},dst=/srv/page,readonly",
-        "--mount", f"type={stype},src={source},dst=/data", "-e", "XDG_DATA_HOME=/data", front["image"],
-        "caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"])
-    if code != 0:
-        return None, f"the page's web container did not start (docker logs {DOCKER_FRONT})"
-    ufw = run(["ufw", "status"])
-    if ufw[0] == 0 and re.search(r"^Status: active", ufw[1], re.M):
-        run(["ufw", "allow", f"{DOCKER_PORT}/tcp"])
-    return address, ""
+    have = _site_port(_read(config_dir / "Caddyfile")) or (_container_port(old) if old else None)
+    taken = _taken_ports(run, root)
+    if old and old["State"]["Running"] and have:
+        port = have  # its own container holds the port: that is no reason to move
+    else:
+        port = docker_port(have, taken)
+    skip = set()
+    while port is not None:
+        want = docker_site(front["host"], port)
+        address = f"https://{front['host']}:{port}/"
+        if (old and old["State"]["Running"] and old["Config"]["Image"] == front["image"]
+                and _read(config_dir / "Caddyfile") == want):
+            return address, ""
+        config_dir.mkdir(parents=True, exist_ok=True)
+        _write_keep(config_dir / "Caddyfile", want)
+        if old:
+            run(["docker", "rm", "-f", DOCKER_FRONT])
+            old = None
+        stype, source = front["storage"]
+        code, _out, err = run([
+            "docker", "run", "-d", "--name", DOCKER_FRONT, "--restart", "unless-stopped",
+            "--network", front["network"], "--label", f"org.godspeed.addon={NAME}", "-p", f"{port}:{port}",
+            "--mount", f"type=bind,src={config_dir},dst=/etc/caddy,readonly",
+            "--mount", f"type=bind,src={PAGE_DIR},dst=/srv/page,readonly",
+            "--mount", f"type={stype},src={source},dst=/data", "-e", "XDG_DATA_HOME=/data", front["image"],
+            "caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"])
+        if code == 0:
+            ufw = run(["ufw", "status"])
+            if ufw[0] == 0 and re.search(r"^Status: active", ufw[1], re.M):
+                run(["ufw", "allow", f"{port}/tcp"])
+            return address, ""
+        if not re.search(r"port is already allocated|address already in use|failed to bind|Bind for", _out + err, re.I):
+            return None, f"the page's web container did not start (docker logs {DOCKER_FRONT})"
+        run(["docker", "rm", "-f", DOCKER_FRONT])  # the half-made container holds the name
+        skip.add(port)  # docker refused it although nothing showed it: the next one
+        port = docker_port(None, taken, skip)
+    return None, (f"no free port was found for the page from {DOCKER_PORT} to {DOCKER_PORT + PORT_TRIES - 1}, "
+                  "so it has no address; free one of them or stop what holds them, and the page gets its address on its own")
 
 
 def publish_page(gs, run=sh, root="/", tried=None):
     if gs.docker:
-        return publish_docker(gs, run)
+        return publish_docker(gs, run, root=root)
     front = native_front(root, run)
     if front is None:
         return None, "no Caddy holds Godspeed's web address on this server, so the page has no address"

@@ -362,7 +362,12 @@ except ValueError:
     say "Godspeed's assistant could not be given $DISPLAY's recipe and folder yet ($(printf '%s' "$door_said" | tail -n 1 | sed "s/^$NAME: //")); everything else works, and running this line again tries it again."
   fi
   if [ -n "$address" ]; then say "Its page, behind your Godspeed sign-in: $address"
-  else say "Its page gets an address as soon as Godspeed's web address is found; '$NAME status' shows it."; fi
+  else
+    local nopage
+    nopage="$("/usr/local/sbin/$NAME" status 2>/dev/null | sed -n 's/.*"the page has no address: \([^"]*\)".*/\1/p' | head -n 1)"
+    if [ -n "$nopage" ]; then say "Its page has no address yet: $nopage. The relay tries again every few minutes, and '$NAME status' shows the address once there is one."
+    else say "Its page gets an address as soon as Godspeed's web address is found; '$NAME status' shows it."; fi
+  fi
   if [ "$channel" = "False" ]; then
     say "Its messages cannot reach you yet: your Godspeed has no Telegram connected. Connect Telegram in your Godspeed; messages wait until then. '$NAME test-alert' then queues a test message to check that one arrives."
   else
